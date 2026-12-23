@@ -27,13 +27,6 @@ impl WakePipe {
         })
     }
 
-    fn wake(&self) {
-        let b: u8 = 1;
-        unsafe {
-            let _ = libc::write(self.write_fd, &b as *const u8 as *const libc::c_void, 1);
-        }
-    }
-
     fn drain(&self) {
         let mut buf = [0u8; 64];
         loop {
@@ -141,7 +134,7 @@ pub fn run(ctrl: UiController) {
     let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     if prefer_wayland {
         if let Err(ctrl) = wayland_shell::try_run(ctrl) {
-            x11_shell::run(ctrl);
+            x11_shell::run(*ctrl);
         }
     } else {
         x11_shell::run(ctrl);
@@ -993,22 +986,20 @@ mod wayland_shell {
                         state.closed = true;
                     }
                 }
-                wl_keyboard::Event::Leave { .. } => {
-                    if state.ctrl.layout.is_popup {
-                        state.closed = true;
-                    }
+                wl_keyboard::Event::Leave { .. } if state.ctrl.layout.is_popup => {
+                    state.closed = true;
                 }
                 _ => {}
             }
         }
     }
 
-    pub fn try_run(ctrl: UiController) -> Result<(), UiController> {
+    pub fn try_run(ctrl: UiController) -> Result<(), Box<UiController>> {
         let Ok(conn) = Connection::connect_to_env() else {
-            return Err(ctrl);
+            return Err(Box::new(ctrl));
         };
         let Some(pipe) = WakePipe::new() else {
-            return Err(ctrl);
+            return Err(Box::new(ctrl));
         };
 
         let mut event_queue = conn.new_event_queue::<WaylandState>();
@@ -1037,11 +1028,11 @@ mod wayland_shell {
         let display = conn.display();
         let _registry = display.get_registry(&qh, ());
         if event_queue.roundtrip(&mut state).is_err() {
-            return Err(state.ctrl);
+            return Err(Box::new(state.ctrl));
         }
 
         let (Some(compositor), Some(shm)) = (state.compositor.clone(), state.shm.clone()) else {
-            return Err(state.ctrl);
+            return Err(Box::new(state.ctrl));
         };
 
         let surface = compositor.create_surface(&qh, ());
@@ -1096,7 +1087,7 @@ mod wayland_shell {
             _xdg_toplevel_hold = Some(tl);
             _xdg_decoration_hold = dec;
         } else {
-            return Err(state.ctrl);
+            return Err(Box::new(state.ctrl));
         }
 
         surface.commit();

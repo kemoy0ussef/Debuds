@@ -281,6 +281,7 @@ impl UiController {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub fn quit_daemon(&mut self) {
         let _ = self.client.quit_daemon();
         self.should_exit = true;

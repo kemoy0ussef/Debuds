@@ -151,6 +151,7 @@ impl IpcClient {
         self.send_request(ClientRequest::RetryConnection)
     }
 
+    #[cfg(target_os = "windows")]
     pub fn quit_daemon(&self) -> u64 {
         self.send_request(ClientRequest::QuitDaemon)
     }
