@@ -625,229 +625,242 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
-
-    use debuds_core::model::DisconnectedReason;
-    use debuds_core::transport::{
-        BluetoothAddress, BluetoothTransport, RfcommStream, StreamEvent, TransportProbe,
-        TransportSignal,
-    };
-
-    struct DummyStream;
-
-    impl RfcommStream for DummyStream {
-        async fn write_all(&self, _data: &[u8]) -> Result<(), ()> {
-            Ok(())
-        }
-        async fn close(&self) {}
-    }
-
-    struct IdleTransport;
-
-    impl BluetoothTransport for IdleTransport {
-        type Stream = DummyStream;
-
-        fn subscribe_signals(&self) -> mpsc::UnboundedReceiver<TransportSignal> {
-            mpsc::unbounded_channel().1
-        }
-
-        async fn probe(&self) -> TransportProbe {
-            TransportProbe::Unavailable(DisconnectedReason::Waiting)
-        }
-
-        async fn open(
-            &self,
-            _addr: BluetoothAddress,
-            _cancel: &Arc<AtomicBool>,
-        ) -> Result<(Self::Stream, mpsc::UnboundedReceiver<StreamEvent>), DisconnectedReason>
-        {
-            Err(DisconnectedReason::Waiting)
-        }
-
-        fn shutdown_sync(&self) {}
-    }
 
     #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn windows_named_pipe_ipc_end_to_end() {
-        use debuds_core::model::ThemeMode;
-        use tokio::net::windows::named_pipe::ClientOptions;
+    mod windows_ipc_tests {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pipe_name = format!(r"\\.\pipe\debuds-test-{}-{nanos}", std::process::id());
-        let data_dir =
-            std::env::temp_dir().join(format!("debuds_ipc_test_{}_{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data_dir);
+        use debuds_core::model::{DisconnectedReason, ThemeMode};
+        use debuds_core::transport::{
+            BluetoothAddress, BluetoothTransport, RfcommStream, StreamEvent, TransportProbe,
+            TransportSignal,
+        };
 
-        let transport = Arc::new(IdleTransport);
-        let (controller, actor_fut) = CoreController::start(transport, data_dir.clone(), false);
-        let actor_handle = tokio::spawn(actor_fut);
+        struct DummyStream;
 
-        let hub = IpcHub::new();
-        let (quit_tx, _quit_rx) = mpsc::unbounded_channel();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let mut state_rx = controller.subscribe_state();
-        let hub_for_state = hub.clone();
-        let state_forwarder = tokio::spawn(async move {
-            while state_rx.changed().await.is_ok() {
-                let snap = state_rx.borrow().clone();
-                hub_for_state.broadcast_state(&snap);
+        impl RfcommStream for DummyStream {
+            async fn write_all(&self, _data: &[u8]) -> Result<(), ()> {
+                Ok(())
             }
-        });
+            async fn close(&self) {}
+        }
 
-        let server_pipe = pipe_name.clone();
-        let server_hub = hub.clone();
-        let server_ctrl = controller.clone();
-        let server_handle = tokio::spawn(async move {
-            let _ =
-                serve_windows_pipe_at(&server_pipe, server_hub, server_ctrl, quit_tx, shutdown_rx)
-                    .await;
-        });
+        struct IdleTransport;
 
-        // Wait briefly for first pipe instance to be ready
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        impl BluetoothTransport for IdleTransport {
+            type Stream = DummyStream;
 
-        async fn read_msg<R: AsyncBufRead + Unpin>(reader: &mut R) -> ServerMessage {
-            let mut buf = Vec::new();
-            match tokio::time::timeout(Duration::from_secs(2), read_bounded_line(reader, &mut buf))
+            fn subscribe_signals(&self) -> mpsc::UnboundedReceiver<TransportSignal> {
+                mpsc::unbounded_channel().1
+            }
+
+            async fn probe(&self) -> TransportProbe {
+                TransportProbe::Unavailable(DisconnectedReason::Waiting)
+            }
+
+            async fn open(
+                &self,
+                _addr: BluetoothAddress,
+                _cancel: &Arc<AtomicBool>,
+            ) -> Result<(Self::Stream, mpsc::UnboundedReceiver<StreamEvent>), DisconnectedReason>
+            {
+                Err(DisconnectedReason::Waiting)
+            }
+
+            fn shutdown_sync(&self) {}
+        }
+
+        #[tokio::test]
+        async fn windows_named_pipe_ipc_end_to_end() {
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let pipe_name = format!(r"\\.\pipe\debuds-test-{}-{nanos}", std::process::id());
+            let data_dir = std::env::temp_dir()
+                .join(format!("debuds_ipc_test_{}_{nanos}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data_dir);
+
+            let transport = Arc::new(IdleTransport);
+            let (controller, actor_fut) = CoreController::start(transport, data_dir.clone(), false);
+            let actor_handle = tokio::spawn(actor_fut);
+
+            let hub = IpcHub::new();
+            let (quit_tx, _quit_rx) = mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let mut state_rx = controller.subscribe_state();
+            let hub_for_state = hub.clone();
+            let state_forwarder = tokio::spawn(async move {
+                while state_rx.changed().await.is_ok() {
+                    let snap = state_rx.borrow().clone();
+                    hub_for_state.broadcast_state(&snap);
+                }
+            });
+
+            let server_pipe = pipe_name.clone();
+            let server_hub = hub.clone();
+            let server_ctrl = controller.clone();
+            let server_handle = tokio::spawn(async move {
+                let _ = serve_windows_pipe_at(
+                    &server_pipe,
+                    server_hub,
+                    server_ctrl,
+                    quit_tx,
+                    shutdown_rx,
+                )
+                .await;
+            });
+
+            // Wait briefly for first pipe instance to be ready
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            async fn read_msg<R: AsyncBufRead + Unpin>(reader: &mut R) -> ServerMessage {
+                let mut buf = Vec::new();
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    read_bounded_line(reader, &mut buf),
+                )
                 .await
                 .expect("timeout reading server msg")
                 .expect("io ok")
-            {
-                ReadLineStatus::Line(line) => decode_message(&line).expect("valid server msg"),
-                _ => panic!("expected IPC line"),
+                {
+                    ReadLineStatus::Line(line) => decode_message(&line).expect("valid server msg"),
+                    _ => panic!("expected IPC line"),
+                }
             }
-        }
 
-        // 1. Connect Observer client and check FocusOrOpenMain returns ok=false ("no_main_window")
-        let client_obs = ClientOptions::new().open(&pipe_name).expect("open obs");
-        let (obs_r, mut obs_w) = tokio::io::split(client_obs);
-        let mut obs_reader = BufReader::new(obs_r);
+            // 1. Connect Observer client and check FocusOrOpenMain returns ok=false ("no_main_window")
+            let client_obs = ClientOptions::new().open(&pipe_name).expect("open obs");
+            let (obs_r, mut obs_w) = tokio::io::split(client_obs);
+            let mut obs_reader = BufReader::new(obs_r);
 
-        let focus_req = encode_message(&ClientMessage {
-            id: 1,
-            request: ClientRequest::FocusOrOpenMain,
-        })
-        .expect("encode");
-        obs_w.write_all(focus_req.as_bytes()).await.expect("write");
-        let resp = read_msg(&mut obs_reader).await;
-        assert_eq!(
-            resp,
-            ServerMessage::CommandResult {
+            let focus_req = encode_message(&ClientMessage {
                 id: 1,
-                ok: false,
-                error: Some("no_main_window".to_string()),
-            }
-        );
+                request: ClientRequest::FocusOrOpenMain,
+            })
+            .expect("encode");
+            obs_w.write_all(focus_req.as_bytes()).await.expect("write");
+            let resp = read_msg(&mut obs_reader).await;
+            assert_eq!(
+                resp,
+                ServerMessage::CommandResult {
+                    id: 1,
+                    ok: false,
+                    error: Some("no_main_window".to_string()),
+                }
+            );
 
-        // 2. Connect Main client, subscribe, verify initial State + CommandResult
-        let client_main = ClientOptions::new().open(&pipe_name).expect("open main");
-        let (main_r, mut main_w) = tokio::io::split(client_main);
-        let mut main_reader = BufReader::new(main_r);
+            // 2. Connect Main client, subscribe, verify initial State + CommandResult
+            let client_main = ClientOptions::new().open(&pipe_name).expect("open main");
+            let (main_r, mut main_w) = tokio::io::split(client_main);
+            let mut main_reader = BufReader::new(main_r);
 
-        let sub_main = encode_message(&ClientMessage {
-            id: 2,
-            request: ClientRequest::Subscribe { role: UiRole::Main },
-        })
-        .expect("encode");
-        main_w.write_all(sub_main.as_bytes()).await.expect("write");
-
-        let first = read_msg(&mut main_reader).await;
-        assert!(matches!(first, ServerMessage::State(ref s) if s.theme == ThemeMode::System));
-        let ack = read_msg(&mut main_reader).await;
-        assert_eq!(
-            ack,
-            ServerMessage::CommandResult {
+            let sub_main = encode_message(&ClientMessage {
                 id: 2,
-                ok: true,
-                error: None,
-            }
-        );
+                request: ClientRequest::Subscribe { role: UiRole::Main },
+            })
+            .expect("encode");
+            main_w.write_all(sub_main.as_bytes()).await.expect("write");
 
-        // 3. FocusOrOpenMain from Observer now returns ok=true AND Main receives FocusMainWindow
-        let focus_req2 = encode_message(&ClientMessage {
-            id: 3,
-            request: ClientRequest::FocusOrOpenMain,
-        })
-        .expect("encode");
-        obs_w.write_all(focus_req2.as_bytes()).await.expect("write");
+            let first = read_msg(&mut main_reader).await;
+            assert!(matches!(first, ServerMessage::State(ref s) if s.theme == ThemeMode::System));
+            let ack = read_msg(&mut main_reader).await;
+            assert_eq!(
+                ack,
+                ServerMessage::CommandResult {
+                    id: 2,
+                    ok: true,
+                    error: None,
+                }
+            );
 
-        let focus_resp2 = read_msg(&mut obs_reader).await;
-        assert_eq!(
-            focus_resp2,
-            ServerMessage::CommandResult {
+            // 3. FocusOrOpenMain from Observer now returns ok=true AND Main receives FocusMainWindow
+            let focus_req2 = encode_message(&ClientMessage {
                 id: 3,
-                ok: true,
-                error: None,
-            }
-        );
-        let main_focus_evt = read_msg(&mut main_reader).await;
-        assert_eq!(main_focus_evt, ServerMessage::FocusMainWindow);
+                request: ClientRequest::FocusOrOpenMain,
+            })
+            .expect("encode");
+            obs_w.write_all(focus_req2.as_bytes()).await.expect("write");
 
-        // 4. SetTheme(Dark) updates state and pushes live State to Main
-        let theme_req = encode_message(&ClientMessage {
-            id: 4,
-            request: ClientRequest::SetTheme {
-                mode: ThemeMode::Dark,
-            },
-        })
-        .expect("encode");
-        obs_w.write_all(theme_req.as_bytes()).await.expect("write");
+            let focus_resp2 = read_msg(&mut obs_reader).await;
+            assert_eq!(
+                focus_resp2,
+                ServerMessage::CommandResult {
+                    id: 3,
+                    ok: true,
+                    error: None,
+                }
+            );
+            let main_focus_evt = read_msg(&mut main_reader).await;
+            assert_eq!(main_focus_evt, ServerMessage::FocusMainWindow);
 
-        let theme_ack = loop {
-            let msg = read_msg(&mut obs_reader).await;
-            if !matches!(msg, ServerMessage::State(_)) {
-                break msg;
-            }
-        };
-        assert_eq!(
-            theme_ack,
-            ServerMessage::CommandResult {
+            // 4. SetTheme(Dark) updates state and pushes live State to Main
+            let theme_req = encode_message(&ClientMessage {
                 id: 4,
-                ok: true,
-                error: None,
-            }
-        );
-        let pushed_state = read_msg(&mut main_reader).await;
-        assert!(matches!(pushed_state, ServerMessage::State(ref s) if s.theme == ThemeMode::Dark));
+                request: ClientRequest::SetTheme {
+                    mode: ThemeMode::Dark,
+                },
+            })
+            .expect("encode");
+            obs_w.write_all(theme_req.as_bytes()).await.expect("write");
 
-        // 5. Connect Popup client, subscribe, trigger toggle_popup -> receives DismissPopup
-        let client_popup = ClientOptions::new().open(&pipe_name).expect("open popup");
-        let (popup_r, mut popup_w) = tokio::io::split(client_popup);
-        let mut popup_reader = BufReader::new(popup_r);
+            let theme_ack = loop {
+                let msg = read_msg(&mut obs_reader).await;
+                if !matches!(msg, ServerMessage::State(_)) {
+                    break msg;
+                }
+            };
+            assert_eq!(
+                theme_ack,
+                ServerMessage::CommandResult {
+                    id: 4,
+                    ok: true,
+                    error: None,
+                }
+            );
+            let pushed_state = read_msg(&mut main_reader).await;
+            assert!(
+                matches!(pushed_state, ServerMessage::State(ref s) if s.theme == ThemeMode::Dark)
+            );
 
-        let sub_popup = encode_message(&ClientMessage {
-            id: 5,
-            request: ClientRequest::Subscribe {
-                role: UiRole::Popup,
-            },
-        })
-        .expect("encode");
-        popup_w
-            .write_all(sub_popup.as_bytes())
-            .await
-            .expect("write");
-        let _initial_popup_state = read_msg(&mut popup_reader).await;
-        let _popup_sub_ack = read_msg(&mut popup_reader).await;
+            // 5. Connect Popup client, subscribe, trigger toggle_popup -> receives DismissPopup
+            let client_popup = ClientOptions::new().open(&pipe_name).expect("open popup");
+            let (popup_r, mut popup_w) = tokio::io::split(client_popup);
+            let mut popup_reader = BufReader::new(popup_r);
 
-        hub.toggle_popup(None);
-        let dismiss_evt = read_msg(&mut popup_reader).await;
-        assert_eq!(dismiss_evt, ServerMessage::DismissPopup);
+            let sub_popup = encode_message(&ClientMessage {
+                id: 5,
+                request: ClientRequest::Subscribe {
+                    role: UiRole::Popup,
+                },
+            })
+            .expect("encode");
+            popup_w
+                .write_all(sub_popup.as_bytes())
+                .await
+                .expect("write");
+            let _initial_popup_state = read_msg(&mut popup_reader).await;
+            let _popup_sub_ack = read_msg(&mut popup_reader).await;
 
-        // Clean shutdown
-        let _ = shutdown_tx.send(true);
-        controller.shutdown_sync();
-        drop(obs_w);
-        drop(main_w);
-        drop(popup_w);
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
-        state_forwarder.abort();
-        let _ = std::fs::remove_dir_all(&data_dir);
+            hub.toggle_popup(None);
+            let dismiss_evt = read_msg(&mut popup_reader).await;
+            assert_eq!(dismiss_evt, ServerMessage::DismissPopup);
+
+            // Clean shutdown
+            let _ = shutdown_tx.send(true);
+            controller.shutdown_sync();
+            drop(obs_w);
+            drop(main_w);
+            drop(popup_w);
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
+            state_forwarder.abort();
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
     }
 
     #[test]

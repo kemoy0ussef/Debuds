@@ -31,6 +31,7 @@ struct StatusNotifierItem {
     callbacks: Arc<TrayCallbacks>,
 }
 
+#[allow(clippy::type_complexity)]
 #[interface(name = "org.kde.StatusNotifierItem")]
 impl StatusNotifierItem {
     #[zbus(property)]
@@ -121,6 +122,7 @@ struct DbusMenu {
     callbacks: Arc<TrayCallbacks>,
 }
 
+#[allow(clippy::type_complexity)]
 #[interface(name = "com.canonical.dbusmenu")]
 impl DbusMenu {
     #[zbus(property)]
