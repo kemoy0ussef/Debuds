@@ -425,7 +425,11 @@ impl BluetoothTransport for LinuxTransport {
             .map_err(|_| DisconnectedReason::Waiting)??;
 
         let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let async_fd = Arc::new(AsyncFd::new(owned_fd).map_err(|_| DisconnectedReason::Waiting)?);
+        // SAFETY: `owned_fd` owns a valid, open non-blocking RFCOMM socket fd and keeps
+        // it alive and unchanged for the lifetime of the `AsyncFd`.
+        let async_fd = Arc::new(
+            unsafe { AsyncFd::register(owned_fd) }.map_err(|_| DisconnectedReason::Waiting)?,
+        );
 
         let (tx, rx) = mpsc::unbounded_channel();
         let stop_notify = Arc::new(Notify::new());
@@ -510,6 +514,11 @@ impl BluetoothTransport for LinuxTransport {
     }
 }
 
+async fn next_message(stream: &mut zbus::MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    use zbus::export::futures_core::Stream;
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
+}
+
 async fn watch_dbus_signals(
     tx: mpsc::UnboundedSender<TransportSignal>,
     shutdown: Arc<AtomicBool>,
@@ -556,8 +565,7 @@ async fn watch_dbus_signals(
             }
         }
 
-        use zbus::export::futures_util::StreamExt;
-        while let Some(Ok(msg)) = stream.next().await {
+        while let Some(Ok(msg)) = next_message(&mut stream).await {
             if shutdown_sys.load(Ordering::Acquire) {
                 break;
             }
@@ -615,8 +623,7 @@ async fn watch_dbus_signals(
         )
         .await;
 
-    use zbus::export::futures_util::StreamExt;
-    while let Some(Ok(msg)) = session_stream.next().await {
+    while let Some(Ok(msg)) = next_message(&mut session_stream).await {
         if shutdown.load(Ordering::Acquire) {
             break;
         }

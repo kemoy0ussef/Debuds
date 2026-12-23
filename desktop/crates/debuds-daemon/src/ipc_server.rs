@@ -627,7 +627,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    use debuds_core::model::{DisconnectedReason, ThemeMode};
+    use debuds_core::model::DisconnectedReason;
     use debuds_core::transport::{
         BluetoothAddress, BluetoothTransport, RfcommStream, StreamEvent, TransportProbe,
         TransportSignal,
@@ -670,6 +670,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn windows_named_pipe_ipc_end_to_end() {
+        use debuds_core::model::ThemeMode;
         use tokio::net::windows::named_pipe::ClientOptions;
 
         let nanos = std::time::SystemTime::now()
