@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -25,23 +26,50 @@ android {
         versionName = "1.0.0"
     }
 
-    val releaseStorePath = keystoreProperties.getProperty("storeFile")
-    val releaseStoreFile = releaseStorePath?.let { rootProject.file(it) }
+    val envStoreFile = providers.environmentVariable("KEYSTORE_FILE").orNull?.takeIf { it.isNotBlank() }
+    val envStorePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull?.takeIf { it.isNotBlank() }
+    val envKeyAlias = providers.environmentVariable("KEY_ALIAS").orNull?.takeIf { it.isNotBlank() }
+    val envKeyPassword = providers.environmentVariable("KEY_PASSWORD").orNull?.takeIf { it.isNotBlank() }
+    val hasCompleteEnvSigning =
+        envStoreFile != null &&
+            envStorePassword != null &&
+            envKeyAlias != null &&
+            envKeyPassword != null
+
+    val propStoreFile = keystoreProperties.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    val propStorePassword = keystoreProperties.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    val propKeyAlias = keystoreProperties.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    val propKeyPassword = keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+
+    val releaseStorePath = if (hasCompleteEnvSigning) envStoreFile else propStoreFile
+    val releaseStorePassword = if (hasCompleteEnvSigning) envStorePassword else propStorePassword
+    val releaseKeyAlias = if (hasCompleteEnvSigning) envKeyAlias else propKeyAlias
+    val releaseKeyPassword = if (hasCompleteEnvSigning) envKeyPassword else propKeyPassword
+
+    val releaseStoreFile = releaseStorePath?.let { path ->
+        val candidate = File(path)
+        if (candidate.isAbsolute) candidate else rootProject.file(path)
+    }
     val hasReleaseKeystore =
         releaseStoreFile?.exists() == true &&
-            !keystoreProperties.getProperty("storePassword").isNullOrBlank() &&
-            !keystoreProperties.getProperty("keyAlias").isNullOrBlank() &&
-            !keystoreProperties.getProperty("keyPassword").isNullOrBlank()
+            !releaseStorePassword.isNullOrBlank() &&
+            !releaseKeyAlias.isNullOrBlank() &&
+            !releaseKeyPassword.isNullOrBlank()
 
     signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {
                 storeFile = releaseStoreFile
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     buildTypes {

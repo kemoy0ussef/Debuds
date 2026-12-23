@@ -95,6 +95,68 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew assembleRelease
 ```
 
+## Signing & Releases
+
+### Local Android Keystore Setup
+
+Android release signing checks environment variables first (`KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) and falls back to `android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). When neither is configured, `./gradlew assembleRelease` falls back to an unsigned APK so contributors can still build locally.
+
+Generate a one-time PKCS12 release keystore outside the repository (Windows PowerShell):
+
+```powershell
+& "C:\Program Files\Android\Android Studio\jbr\bin\keytool.exe" -genkeypair `
+  -v -storetype PKCS12 `
+  -keystore "$env:USERPROFILE\.debuds-release.jks" `
+  -alias debuds `
+  -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Optionally create `android/keystore.properties` (git-ignored) for local signed builds:
+
+```properties
+storeFile=C:\\Users\\<you>\\.debuds-release.jks
+storePassword=<store-password>
+keyAlias=debuds
+keyPassword=<key-password>
+```
+
+> Never commit `.jks`, `.keystore`, or `keystore.properties` files.
+
+### Automated GitHub Releases
+
+`.github/workflows/release.yml` builds Android, Windows x64, and Linux x86_64 release artifacts with `SHA256SUMS.txt` and build provenance attestations. Configure these four repository secrets to enable signed Android releases (otherwise an unsigned APK is uploaded with a warning):
+
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded contents of your PKCS12 keystore
+- `ANDROID_KEYSTORE_PASSWORD` — keystore store password (mapped to `KEYSTORE_PASSWORD`)
+- `KEY_ALIAS` — signing key alias
+- `KEY_PASSWORD` — signing key password
+
+Publish a release by pushing a version tag:
+
+```bash
+git tag v1.0.0 && git push --tags
+```
+
+### Verifying Downloads
+
+Verify archive checksums against `SHA256SUMS.txt`:
+
+```bash
+# Linux / macOS
+sha256sum -c SHA256SUMS.txt
+
+# Windows PowerShell
+Get-FileHash .\Debuds-v1.0.0-windows-x64.zip -Algorithm SHA256
+```
+
+Verify the Android APK's SHA-256 signing certificate fingerprint (using `apksigner` from the Android SDK `build-tools`):
+
+```bash
+apksigner verify --print-certs Debuds-v1.0.0-android.apk
+```
+
+Compare the printed `Signer #1 certificate SHA-256 digest` with your expected release fingerprint.
+
 ## Protocol & Hardware Reference
 
 Both Android and Desktop implementations share a single source of truth for the Redmi Buds 6 Play RFCOMM binary protocol:

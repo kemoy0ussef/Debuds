@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  TAG: ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  android-release:
+    name: Android Release APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests and lint
+        run: ./gradlew testDebugUnitTest lintDebug
+
+      - name: Prepare Android release signing
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            if [[ -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" || -z "${KEY_PASSWORD}" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but one or more of ANDROID_KEYSTORE_PASSWORD, KEY_ALIAS, or KEY_PASSWORD are missing."
+              exit 1
+            fi
+            umask 077
+            KEYSTORE_PATH="${RUNNER_TEMP}/debuds-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; building unsigned release APK."
+            {
+              echo "### Android Release Signing"
+              echo ""
+              echo "> **Warning:** \`ANDROID_KEYSTORE_BASE64\` is not configured in repository secrets. The APK for \`${TAG}\` was built **unsigned** (\`Debuds-${TAG}-android-unsigned.apk\`)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "keystore_path=" >> "${GITHUB_OUTPUT}"
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build release APK
+        env:
+          KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Remove temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/debuds-release.jks"
+
+      - name: Package APK artifact
+        shell: bash
+        env:
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${IS_SIGNED}" == "true" ]]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/Debuds-${TAG}-android.apk"
+          else
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/Debuds-${TAG}-android-unsigned.apk"
+          fi
+          ls -lh dist/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: android/dist/Debuds-${{ env.TAG }}-android*.apk
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Desktop Release (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-features
+
+      - name: Run debuds-ui tests
+        run: cargo test -p debuds-ui
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package Windows x64 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = "dist/Debuds-$($env:TAG)-windows-x64.zip"
+          Compress-Archive -Force -Path @(
+            "target/release/debuds-daemon.exe",
+            "target/release/debuds-ui.exe"
+          ) -DestinationPath $zipPath
+          Get-Item $zipPath | Format-Table Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: desktop/dist/Debuds-${{ env.TAG }}-windows-x64.zip
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Desktop Release (Linux x86_64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libx11-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-features
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package Linux x86_64 tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist/stage
+          install -m 755 target/release/debuds-daemon dist/stage/debuds-daemon
+          install -m 755 target/release/debuds-ui dist/stage/debuds-ui
+          cp -r packaging/linux/* dist/stage/
+          chmod +x dist/stage/install.sh
+          tar -C dist/stage -czf "dist/Debuds-${TAG}-linux-x86_64.tar.gz" .
+          ls -lh "dist/Debuds-${TAG}-linux-x86_64.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          path: desktop/dist/Debuds-${{ env.TAG }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [android-release, desktop-windows, desktop-linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum Debuds-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/Debuds-*
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release-assets/Debuds-*
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
