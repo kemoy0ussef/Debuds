@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "debuds-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "debuds-daemon"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "debuds-core",
  "libc",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "debuds-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "debuds-core",
