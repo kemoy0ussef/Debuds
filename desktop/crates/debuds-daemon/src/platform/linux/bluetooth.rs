@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use debuds_core::model::DisconnectedReason;
@@ -11,7 +10,8 @@ use debuds_core::transport::{
     BluetoothAddress, BluetoothTransport, RfcommStream, StreamEvent, TransportProbe,
     TransportSignal,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::platform::linux::protocol_helpers::{
@@ -23,7 +23,6 @@ const BTPROTO_RFCOMM: libc::c_int = 3;
 const RFCOMM_CHANNEL: u8 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(4500);
 const CONNECT_POLL_SLICE_MS: libc::c_int = 200;
-const READER_POLL_SLICE_MS: libc::c_int = 250;
 
 #[repr(C)]
 struct SockAddrRc {
@@ -169,69 +168,43 @@ fn connect_rfcomm_blocking(
         }
     }
 
-    // Switch back to blocking mode for reliable write_all
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        return Err(DisconnectedReason::Waiting);
-    }
-
+    // Keep fd non-blocking for tokio::io::unix::AsyncFd
     Ok(guard.disarm())
 }
 
-fn send_all_blocking(fd: RawFd, data: &[u8]) -> Result<(), ()> {
-    let mut offset = 0;
-    while offset < data.len() {
-        let sent = unsafe {
-            libc::send(
-                fd,
-                data[offset..].as_ptr().cast::<libc::c_void>(),
-                data.len() - offset,
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent < 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::EINTR {
-                continue;
-            }
-            return Err(());
-        }
-        if sent == 0 {
-            return Err(());
-        }
-        offset += sent as usize;
-    }
-    Ok(())
-}
-
 struct LinuxSocketInner {
-    fd: AtomicI32,
-    stop_flag: AtomicBool,
-    write_lock: Mutex<()>,
-    reader_join: Mutex<Option<JoinHandle<()>>>,
+    async_fd: Arc<AsyncFd<OwnedFd>>,
+    closed: AtomicBool,
+    stop_notify: Arc<Notify>,
+    write_lock: AsyncMutex<()>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl LinuxSocketInner {
-    fn close_blocking(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        let fd = self.fd.load(Ordering::Acquire);
-        if fd >= 0 {
+    fn signal_close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
             unsafe {
-                libc::shutdown(fd, libc::SHUT_RDWR);
+                libc::shutdown(self.async_fd.as_raw_fd(), libc::SHUT_RDWR);
             }
+            self.stop_notify.notify_waiters();
         }
-        if let Ok(mut guard) = self.reader_join.lock()
+    }
+
+    async fn close_async(&self) {
+        self.signal_close();
+        let handle = self.reader_task.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    fn close_sync(&self) {
+        self.signal_close();
+        if let Ok(mut guard) = self.reader_task.lock()
             && let Some(handle) = guard.take()
-            && handle.thread().id() != std::thread::current().id()
         {
-            let _ = handle.join();
-        }
-        let _write_guard = self.write_lock.lock();
-        let fd_to_close = self.fd.swap(-1, Ordering::AcqRel);
-        if fd_to_close >= 0 {
-            unsafe {
-                libc::close(fd_to_close);
-            }
+            handle.abort();
         }
     }
 }
@@ -244,32 +217,50 @@ pub struct LinuxSocket {
 
 impl RfcommStream for LinuxSocket {
     async fn write_all(&self, data: &[u8]) -> Result<(), ()> {
-        let inner = self.inner.clone();
-        let payload = data.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let _guard = inner.write_lock.lock().map_err(|_| ())?;
-            let fd = inner.fd.load(Ordering::Acquire);
-            if fd < 0 {
+        let _guard = self.inner.write_lock.lock().await;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let mut offset = 0;
+        while offset < data.len() {
+            let mut ready = self.inner.async_fd.writable().await.map_err(|_| ())?;
+            let fd = self.inner.async_fd.as_raw_fd();
+            let sent = unsafe {
+                libc::send(
+                    fd,
+                    data[offset..].as_ptr().cast::<libc::c_void>(),
+                    data.len() - offset,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if sent > 0 {
+                offset += sent as usize;
+            } else if sent == 0 {
+                return Err(());
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    ready.clear_ready();
+                    continue;
+                }
+                if err == libc::EINTR {
+                    continue;
+                }
                 return Err(());
             }
-            send_all_blocking(fd, &payload)
-        })
-        .await
-        .map_err(|_| ())?
+        }
+        Ok(())
     }
 
     async fn close(&self) {
-        let inner = self.inner.clone();
-        let registry = self.registry.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            inner.close_blocking();
-            if let Ok(mut slot) = registry.lock()
-                && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inner))
-            {
-                *slot = None;
-            }
-        })
-        .await;
+        self.inner.close_async().await;
+        if let Ok(mut slot) = self.registry.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *slot = None;
+        }
     }
 }
 
@@ -277,6 +268,8 @@ pub struct LinuxTransport {
     connect_lock: AsyncMutex<()>,
     active_inner: Arc<Mutex<Option<Arc<LinuxSocketInner>>>>,
     shutdown_flag: Arc<AtomicBool>,
+    system_conn: Arc<AsyncMutex<Option<zbus::Connection>>>,
+    session_conn: Arc<AsyncMutex<Option<zbus::Connection>>>,
 }
 
 impl LinuxTransport {
@@ -285,7 +278,24 @@ impl LinuxTransport {
             connect_lock: AsyncMutex::new(()),
             active_inner: Arc::new(Mutex::new(None)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            system_conn: Arc::new(AsyncMutex::new(None)),
+            session_conn: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    async fn get_system_conn(&self) -> Option<zbus::Connection> {
+        let mut guard = self.system_conn.lock().await;
+        if let Some(conn) = guard.as_ref() {
+            return Some(conn.clone());
+        }
+        let conn = zbus::Connection::system().await.ok()?;
+        *guard = Some(conn.clone());
+        Some(conn)
+    }
+
+    async fn reset_system_conn(&self) {
+        let mut guard = self.system_conn.lock().await;
+        *guard = None;
     }
 }
 
@@ -295,19 +305,21 @@ impl BluetoothTransport for LinuxTransport {
     fn subscribe_signals(&self) -> mpsc::UnboundedReceiver<TransportSignal> {
         let (tx, rx) = mpsc::unbounded_channel();
         let shutdown = self.shutdown_flag.clone();
+        let system_conn = self.system_conn.clone();
+        let session_conn = self.session_conn.clone();
 
         tokio::spawn(async move {
-            let _ = watch_dbus_signals(tx, shutdown).await;
+            let _ = watch_dbus_signals(tx, shutdown, system_conn, session_conn).await;
         });
 
         rx
     }
 
     async fn probe(&self) -> TransportProbe {
-        let Ok(conn) = zbus::Connection::system().await else {
+        let Some(conn) = self.get_system_conn().await else {
             return TransportProbe::Unavailable(DisconnectedReason::BluetoothOff);
         };
-        let Ok(reply) = conn
+        let reply = match conn
             .call_method(
                 Some("org.bluez"),
                 "/",
@@ -316,8 +328,12 @@ impl BluetoothTransport for LinuxTransport {
                 &(),
             )
             .await
-        else {
-            return TransportProbe::Unavailable(DisconnectedReason::BluetoothOff);
+        {
+            Ok(r) => r,
+            Err(_) => {
+                self.reset_system_conn().await;
+                return TransportProbe::Unavailable(DisconnectedReason::BluetoothOff);
+            }
         };
 
         let Ok(objects) = reply.body().deserialize::<ManagedObjects>() else {
@@ -396,7 +412,7 @@ impl BluetoothTransport for LinuxTransport {
             .ok()
             .and_then(|mut slot| slot.take());
         if let Some(prev) = previous {
-            let _ = tokio::task::spawn_blocking(move || prev.close_blocking()).await;
+            prev.close_async().await;
         }
 
         if cancel.load(Ordering::Acquire) {
@@ -408,69 +424,65 @@ impl BluetoothTransport for LinuxTransport {
             .await
             .map_err(|_| DisconnectedReason::Waiting)??;
 
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let async_fd = Arc::new(AsyncFd::new(owned_fd).map_err(|_| DisconnectedReason::Waiting)?);
+
         let (tx, rx) = mpsc::unbounded_channel();
+        let stop_notify = Arc::new(Notify::new());
         let inner = Arc::new(LinuxSocketInner {
-            fd: AtomicI32::new(fd),
-            stop_flag: AtomicBool::new(false),
-            write_lock: Mutex::new(()),
-            reader_join: Mutex::new(None),
+            async_fd: async_fd.clone(),
+            closed: AtomicBool::new(false),
+            stop_notify: stop_notify.clone(),
+            write_lock: AsyncMutex::new(()),
+            reader_task: Mutex::new(None),
         });
 
         let reader_inner = inner.clone();
-        let join_handle = std::thread::Builder::new()
-            .name("debuds-linux-bt-reader".into())
-            .spawn(move || {
-                let mut buf = [0u8; 1024];
+        let reader_handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            'outer: loop {
+                if reader_inner.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut guard = tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    res = async_fd.readable() => match res {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    },
+                };
+
                 loop {
-                    if reader_inner.stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let fd = reader_inner.fd.load(Ordering::Acquire);
-                    if fd < 0 {
-                        break;
-                    }
-
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let ready = unsafe { libc::poll(&mut pfd, 1, READER_POLL_SLICE_MS) };
-                    if ready < 0 {
-                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if err == libc::EINTR {
-                            continue;
-                        }
-                        break;
-                    }
-                    if ready == 0 {
-                        continue;
-                    }
-                    if reader_inner.stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-
                     let n = unsafe {
-                        libc::recv(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0)
+                        libc::recv(
+                            async_fd.as_raw_fd(),
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                            0,
+                        )
                     };
                     if n > 0 {
                         let _ = tx.send(StreamEvent::Bytes(buf[..n as usize].to_vec()));
-                    } else if n < 0 {
+                    } else if n == 0 {
+                        break 'outer;
+                    } else {
                         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                            guard.clear_ready();
+                            break;
+                        }
                         if err == libc::EINTR {
                             continue;
                         }
-                        break;
-                    } else {
-                        break;
+                        break 'outer;
                     }
                 }
-                let _ = tx.send(StreamEvent::Disconnected);
-            })
-            .map_err(|_| DisconnectedReason::Waiting)?;
+            }
+            let _ = tx.send(StreamEvent::Disconnected);
+        });
 
-        if let Ok(mut slot) = inner.reader_join.lock() {
-            *slot = Some(join_handle);
+        if let Ok(mut slot) = inner.reader_task.lock() {
+            *slot = Some(reader_handle);
         }
         if let Ok(mut active) = self.active_inner.lock() {
             *active = Some(inner.clone());
@@ -493,7 +505,7 @@ impl BluetoothTransport for LinuxTransport {
             .ok()
             .and_then(|mut slot| slot.take());
         if let Some(inner) = active {
-            inner.close_blocking();
+            inner.close_sync();
         }
     }
 }
@@ -501,6 +513,8 @@ impl BluetoothTransport for LinuxTransport {
 async fn watch_dbus_signals(
     tx: mpsc::UnboundedSender<TransportSignal>,
     shutdown: Arc<AtomicBool>,
+    system_conn_slot: Arc<AsyncMutex<Option<zbus::Connection>>>,
+    session_conn_slot: Arc<AsyncMutex<Option<zbus::Connection>>>,
 ) -> zbus::Result<()> {
     use zbus::MatchRule;
 
@@ -508,12 +522,22 @@ async fn watch_dbus_signals(
     let tx_sys = tx.clone();
     let shutdown_sys = shutdown.clone();
     tokio::spawn(async move {
-        let Ok(conn) = zbus::Connection::system().await else {
-            return;
+        let conn = {
+            let mut guard = system_conn_slot.lock().await;
+            if let Some(c) = guard.as_ref() {
+                c.clone()
+            } else {
+                let Ok(c) = zbus::Connection::system().await else {
+                    return;
+                };
+                *guard = Some(c.clone());
+                c
+            }
         };
         let mut stream = zbus::MessageStream::from(&conn);
         let rules = [
-            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'",
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Adapter1'",
             "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
             "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
             "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
@@ -548,18 +572,35 @@ async fn watch_dbus_signals(
                     };
                     let _ = tx_sys.send(sig);
                 }
-            } else if matches!(
-                member,
-                "PropertiesChanged" | "InterfacesAdded" | "InterfacesRemoved"
-            ) {
+            } else if member == "PropertiesChanged" {
+                if let Ok((iface, changed, _invalidated)) =
+                    msg.body()
+                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                    && (iface == "org.bluez.Device1" || iface == "org.bluez.Adapter1")
+                    && (changed.contains_key("Connected")
+                        || changed.contains_key("Paired")
+                        || changed.contains_key("Powered"))
+                {
+                    let _ = tx_sys.send(TransportSignal::WakeReconnect);
+                }
+            } else if matches!(member, "InterfacesAdded" | "InterfacesRemoved") {
                 let _ = tx_sys.send(TransportSignal::WakeReconnect);
             }
         }
     });
 
     // Session bus watcher: XDG Portal color-scheme changes
-    let Ok(session) = zbus::Connection::session().await else {
-        return Ok(());
+    let session = {
+        let mut guard = session_conn_slot.lock().await;
+        if let Some(c) = guard.as_ref() {
+            c.clone()
+        } else {
+            let Ok(c) = zbus::Connection::session().await else {
+                return Ok(());
+            };
+            *guard = Some(c.clone());
+            c
+        }
     };
     let mut session_stream = zbus::MessageStream::from(&session);
     let portal_rule =

@@ -89,6 +89,8 @@ impl DeviceSnapshot {
 pub struct AppStateSnapshot {
     pub device: DeviceSnapshot,
     pub auto_low_latency: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
     pub theme: ThemeMode,
     pub system_dark: bool,
 }
@@ -112,6 +114,7 @@ mod tests {
         let base = AppStateSnapshot {
             device: DeviceSnapshot::initial(None),
             auto_low_latency: false,
+            launch_at_login: false,
             theme: ThemeMode::System,
             system_dark: true,
         };

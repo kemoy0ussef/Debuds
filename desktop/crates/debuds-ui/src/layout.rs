@@ -1,7 +1,7 @@
 use debuds_core::model::{AppStateSnapshot, ConnectionStatus, ThemeMode};
 
 pub const MAIN_LOGICAL_WIDTH: f32 = 368.0;
-pub const MAIN_LOGICAL_HEIGHT: f32 = 496.0;
+pub const MAIN_LOGICAL_HEIGHT: f32 = 550.0;
 
 pub const POPUP_LOGICAL_WIDTH: f32 = 320.0;
 pub const POPUP_LOGICAL_HEIGHT_BASE: f32 = 304.0;
@@ -19,6 +19,7 @@ pub enum WindowMode {
 pub enum ControlId {
     LowLatencySwitch,
     AutoLowLatencySwitch,
+    LaunchAtLoginSwitch,
     ThemeOption(ThemeMode),
     FooterRetry,
 }
@@ -48,6 +49,7 @@ pub struct UiModel {
     pub pressed: Option<ControlId>,
     pub error_hint: Option<String>,
     pub pending_ll_req_id: Option<u64>,
+    pub pending_autostart_req: Option<(u64, bool)>,
     pub pulse_dim: bool,
     pub now_unix_secs: u64,
 }
@@ -61,6 +63,7 @@ impl UiModel {
             pressed: None,
             error_hint: None,
             pending_ll_req_id: None,
+            pending_autostart_req: None,
             pulse_dim: false,
             now_unix_secs,
         }
@@ -104,6 +107,8 @@ pub struct Layout {
     pub error_hint_rect: Option<Rect>,
     pub auto_low_latency_row: Option<Rect>,
     pub auto_low_latency_switch: Option<Rect>,
+    pub launch_at_login_row: Option<Rect>,
+    pub launch_at_login_switch: Option<Rect>,
     pub theme_row: Option<Rect>,
     pub theme_container: Option<Rect>,
     pub theme_segments: Option<[(ThemeMode, Rect); 3]>,
@@ -160,7 +165,16 @@ impl Layout {
             switch_h,
         );
 
-        let theme_y = auto_y + 54.0;
+        let launch_y = auto_y + 54.0;
+        let launch_at_login_row = Rect::new(pad_x, launch_y, inner_w, 44.0);
+        let launch_at_login_switch = Rect::new(
+            pad_x + inner_w - switch_w,
+            launch_at_login_row.y + (launch_at_login_row.h - switch_h) * 0.5,
+            switch_w,
+            switch_h,
+        );
+
+        let theme_y = launch_y + 54.0;
         let theme_row = Rect::new(pad_x, theme_y, inner_w, 46.0);
         let seg_container_w = 192.0;
         let seg_container_h = 30.0;
@@ -233,6 +247,8 @@ impl Layout {
             error_hint_rect,
             auto_low_latency_row: Some(auto_low_latency_row),
             auto_low_latency_switch: Some(auto_low_latency_switch),
+            launch_at_login_row: Some(launch_at_login_row),
+            launch_at_login_switch: Some(launch_at_login_switch),
             theme_row: Some(theme_row),
             theme_container: Some(theme_container),
             theme_segments: Some(theme_segments),
@@ -286,6 +302,8 @@ impl Layout {
             error_hint_rect,
             auto_low_latency_row: None,
             auto_low_latency_switch: None,
+            launch_at_login_row: None,
+            launch_at_login_switch: None,
             theme_row: None,
             theme_container: None,
             theme_segments: None,
@@ -302,6 +320,11 @@ impl Layout {
             && auto_sw.contains(x, y)
         {
             return Some(ControlId::AutoLowLatencySwitch);
+        }
+        if let Some(launch_sw) = self.launch_at_login_switch
+            && launch_sw.contains(x, y)
+        {
+            return Some(ControlId::LaunchAtLoginSwitch);
         }
         if let Some(segments) = self.theme_segments {
             for (mode, rect) in segments {
@@ -336,6 +359,7 @@ mod tests {
         AppStateSnapshot {
             device,
             auto_low_latency: false,
+            launch_at_login: false,
             theme: ThemeMode::System,
             system_dark: true,
         }
@@ -357,6 +381,10 @@ mod tests {
 
         let mut hit_rects = vec![layout.low_latency_switch];
         hit_rects.push(layout.auto_low_latency_switch.expect("auto switch"));
+        let launch_sw = layout
+            .launch_at_login_switch
+            .expect("launch at login switch");
+        hit_rects.push(launch_sw);
         for (_, r) in layout.theme_segments.expect("theme segments") {
             hit_rects.push(r);
         }
@@ -370,6 +398,12 @@ mod tests {
                 );
             }
         }
+
+        // Start at login switch responds cleanly to hit_test
+        assert_eq!(
+            layout.hit_test(&model, launch_sw.x + 5.0, launch_sw.y + 5.0),
+            Some(ControlId::LaunchAtLoginSwitch)
+        );
 
         // Low latency switch is disabled while disconnected
         let ll = layout.low_latency_switch;

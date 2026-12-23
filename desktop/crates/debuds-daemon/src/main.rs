@@ -4,15 +4,15 @@
 )]
 
 mod autostart;
-mod icon;
 mod ipc_server;
 mod launcher;
 mod platform;
 
 use std::sync::Arc;
 
+use debuds_core::logging;
 use debuds_core::manager::CoreController;
-use debuds_core::storage::resolve_app_data_dir;
+use debuds_core::storage::{AppPreferencesStore, resolve_app_data_dir};
 use tokio::sync::{mpsc, watch};
 
 use crate::ipc_server::IpcHub;
@@ -56,7 +56,12 @@ fn main() {
         };
 
     let app_data_dir = resolve_app_data_dir();
-    autostart::ensure_autostart_registered_once(&app_data_dir);
+    let prefs = AppPreferencesStore::new(app_data_dir.clone()).load();
+    if prefs.launch_at_login
+        && let Err(err) = autostart::sync_autostart(true)
+    {
+        logging::log_error("autostart", &format!("startup sync failed: {err}"));
+    }
 
     rt.block_on(run_daemon(app_data_dir, background));
 }
@@ -147,7 +152,9 @@ async fn run_daemon(app_data_dir: std::path::PathBuf, background: bool) {
     let ipc_ctrl = controller.clone();
     let ipc_quit = quit_tx.clone();
     let ipc_handle = tokio::spawn(async move {
-        let _ = ipc_server::serve_ipc(ipc_hub, ipc_ctrl, ipc_quit, shutdown_rx).await;
+        if let Err(err) = ipc_server::serve_ipc(ipc_hub, ipc_ctrl, ipc_quit, shutdown_rx).await {
+            logging::log_error("ipc_server", &format!("serve_ipc exited with error: {err}"));
+        }
     });
 
     if !background {

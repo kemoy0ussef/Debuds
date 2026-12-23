@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "linux", test))]
 pub mod protocol_helpers;
 
 #[cfg(target_os = "linux")]

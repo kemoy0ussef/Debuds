@@ -93,6 +93,12 @@ class BudsController(
     private var lastPersistedSnapshot: DeviceSnapshot = normalizeForPersistence(initialSnapshot)
     private var lastPersistedAtMs: Long = 0L
 
+    private val initialCaseBattery = store.loadLastCaseBattery()
+    private var cachedLastCasePercentage: Int? =
+        initialSnapshot.caseBattery.percentage ?: initialCaseBattery.first
+    private var cachedLastCaseUpdatedAt: Long? =
+        initialSnapshot.caseBattery.lastUpdatedAt ?: initialCaseBattery.second
+
     @Volatile
     private var epoch: EpochState = store.loadEpochState()
 
@@ -102,8 +108,9 @@ class BudsController(
     private val foregroundWakeSignal = Object()
 
     private val activeForegroundSocket = AtomicReference<BluetoothSocket?>(null)
-    private val activeConnectingSocket = AtomicReference<BluetoothSocket?>(null)
+    private val activeForegroundConnectingSocket = AtomicReference<BluetoothSocket?>(null)
     private val fgWriteLock = Any()
+    private val lowLatencyTxLock = Any()
 
     private val pendingAckLock = Object()
     @Volatile
@@ -215,8 +222,18 @@ class BudsController(
             // so widgets and Quick Settings stay accurate while the earbuds remain connected.
             closeForegroundSocketsOnly()
             synchronized(stateLock) {
-                if (_snapshot.value.status == ConnectionStatus.CONNECTING) {
-                    markDisconnectedLocked(DisconnectedReason.WAITING)
+                val current = _snapshot.value
+                if (current.status == ConnectionStatus.CONNECTING) {
+                    if (epoch.connected) {
+                        updateSnapshotLocked(
+                            current.copy(
+                                status = ConnectionStatus.DISCONNECTED,
+                                reason = DisconnectedReason.WAITING,
+                            ),
+                        )
+                    } else {
+                        markDisconnectedLocked(DisconnectedReason.WAITING)
+                    }
                 }
             }
             wakeForegroundLoop()
@@ -274,8 +291,14 @@ class BudsController(
                 )
                 store.saveEpochState(epoch)
             }
-            if (_snapshot.value.status == ConnectionStatus.CONNECTING && !foregroundActive.get()) {
-                markDisconnectedLocked(DisconnectedReason.WAITING)
+            val current = _snapshot.value
+            if (current.status == ConnectionStatus.CONNECTING && !foregroundActive.get()) {
+                updateSnapshotLocked(
+                    current.copy(
+                        status = ConnectionStatus.DISCONNECTED,
+                        reason = DisconnectedReason.WAITING,
+                    ),
+                )
             }
         }
         return _snapshot.value
@@ -602,8 +625,12 @@ class BudsController(
                     if (!foregroundActive.get()) {
                         return@synchronized null
                     }
-                    val socket = openRfcommSocket(target, strategy, FOREGROUND_CONNECT_TIMEOUT_MS)
-                        ?: return@synchronized null
+                    val socket = openRfcommSocket(
+                        device = target,
+                        strategy = strategy,
+                        timeoutMs = FOREGROUND_CONNECT_TIMEOUT_MS,
+                        trackAsForeground = true,
+                    ) ?: return@synchronized null
                     val decoder = RedmiBudsProtocol.FrameDecoder()
                     val handshake = performHandshakeBlocking(socket, decoder, HANDSHAKE_TIMEOUT_MS)
                     if (!handshake.ready) {
@@ -611,40 +638,15 @@ class BudsController(
                         return@synchronized null
                     }
                     store.savePreferredStrategy(strategy)
-                    val initialReading = handshake.initialTelemetry
-                        ?: fetchInitialTelemetryBlocking(socket, decoder, INITIAL_TELEMETRY_TIMEOUT_MS)
-                    Triple(socket, decoder, initialReading)
+                    Triple(socket, decoder, handshake.initialTelemetry)
                 } ?: continue
 
                 val (socket, decoder, initialReading) = sessionSetup
                 connectedInRound = true
 
-                synchronized(stateLock) {
-                    val current = _snapshot.value
-                    val withTelemetry = if (initialReading != null) {
-                        lastTelemetryAtMs = SystemClock.elapsedRealtime()
-                        val (lastCasePct, lastCaseTs) = store.loadLastCaseBattery()
-                        EpochPolicy.applyTelemetryToSnapshot(
-                            base = current,
-                            reading = initialReading,
-                            fallbackCasePct = lastCasePct,
-                            fallbackCaseUpdatedAt = lastCaseTs,
-                            nowSecs = System.currentTimeMillis() / 1000L,
-                        )
-                    } else {
-                        current
-                    }
-                    updateSnapshotLocked(
-                        withTelemetry.copy(
-                            status = ConnectionStatus.CONNECTED,
-                            reason = null,
-                        ),
-                    )
-                }
-
                 activeForegroundSocket.set(socket)
                 try {
-                    runForegroundActiveSession(socket, decoder)
+                    runForegroundActiveSession(socket, decoder, initialReading)
                 } finally {
                     activeForegroundSocket.compareAndSet(socket, null)
                     runCatching { socket.close() }
@@ -673,9 +675,12 @@ class BudsController(
     private fun runForegroundActiveSession(
         socket: BluetoothSocket,
         decoder: RedmiBudsProtocol.FrameDecoder,
+        initialReading: RedmiBudsProtocol.TelemetryReading?,
     ) {
         val sessionAlive = AtomicBoolean(true)
         val missedPolls = AtomicInteger(0)
+        val initialTelemetryLock = Object()
+        var initialTelemetryReceived = initialReading != null
 
         val reader = Thread({
             val buf = ByteArray(1024)
@@ -687,12 +692,17 @@ class BudsController(
                         break
                     }
                     if (read > 0) {
-                        val chunk = buf.copyOf(read)
-                        for (frame in decoder.push(chunk)) {
+                        for (frame in decoder.push(buf, read)) {
                             val telemetry = RedmiBudsProtocol.parseBatteryTelemetry(frame)
                             if (telemetry != null) {
                                 missedPolls.set(0)
                                 applyTelemetry(telemetry)
+                                synchronized(initialTelemetryLock) {
+                                    if (!initialTelemetryReceived) {
+                                        initialTelemetryReceived = true
+                                        initialTelemetryLock.notifyAll()
+                                    }
+                                }
                                 continue
                             }
                             val expected = pendingAckCounter
@@ -714,6 +724,9 @@ class BudsController(
                 // Socket closed or lost link.
             } finally {
                 sessionAlive.set(false)
+                synchronized(initialTelemetryLock) {
+                    initialTelemetryLock.notifyAll()
+                }
                 synchronized(pendingAckLock) {
                     pendingAckLock.notifyAll()
                 }
@@ -721,6 +734,51 @@ class BudsController(
             }
         }, "debuds-fg-reader").apply { isDaemon = true }
         reader.start()
+
+        if (initialReading != null) {
+            synchronized(stateLock) {
+                lastTelemetryAtMs = SystemClock.elapsedRealtime()
+                val withTelemetry = EpochPolicy.applyTelemetryToSnapshot(
+                    base = _snapshot.value,
+                    reading = initialReading,
+                    fallbackCasePct = cachedLastCasePercentage,
+                    fallbackCaseUpdatedAt = cachedLastCaseUpdatedAt,
+                    nowSecs = System.currentTimeMillis() / 1000L,
+                )
+                updateSnapshotLocked(
+                    withTelemetry.copy(
+                        status = ConnectionStatus.CONNECTED,
+                        reason = null,
+                    ),
+                )
+            }
+        } else {
+            if (writeToSocket(socket, RedmiBudsProtocol.BATTERY_REQUEST, fgWriteLock)) {
+                val deadline = SystemClock.uptimeMillis() + INITIAL_TELEMETRY_TIMEOUT_MS
+                synchronized(initialTelemetryLock) {
+                    while (!initialTelemetryReceived && sessionAlive.get() && foregroundActive.get()) {
+                        val remaining = deadline - SystemClock.uptimeMillis()
+                        if (remaining <= 0L) {
+                            break
+                        }
+                        runCatching { initialTelemetryLock.wait(remaining) }
+                    }
+                }
+            }
+            if (sessionAlive.get() && foregroundActive.get()) {
+                synchronized(stateLock) {
+                    val current = _snapshot.value
+                    if (current.status != ConnectionStatus.CONNECTED) {
+                        updateSnapshotLocked(
+                            current.copy(
+                                status = ConnectionStatus.CONNECTED,
+                                reason = null,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
 
         val shouldAuto = synchronized(stateLock) {
             EpochPolicy.shouldApplyAutoLowLatency(store.getAutoLowLatency(), epoch)
@@ -844,7 +902,7 @@ class BudsController(
         socket: BluetoothSocket,
         enabled: Boolean,
         timeoutMs: Long,
-    ): RedmiBudsProtocol.LowLatencyAck? {
+    ): RedmiBudsProtocol.LowLatencyAck? = synchronized(lowLatencyTxLock) {
         val nextCounter = counter.incrementAndGet() and 0xFF
         val frame = RedmiBudsProtocol.encodeLowLatencyCommand(nextCounter, enabled)
 
@@ -858,7 +916,7 @@ class BudsController(
                 pendingAckCounter = -1
                 pendingAckResult = null
             }
-            return null
+            return@synchronized null
         }
 
         val deadline = SystemClock.uptimeMillis() + timeoutMs
@@ -876,7 +934,7 @@ class BudsController(
             val result = pendingAckResult
             pendingAckCounter = -1
             pendingAckResult = null
-            return result
+            result
         }
     }
 
@@ -903,7 +961,12 @@ class BudsController(
                     }
 
                     val connectTimeout = minOf(BG_CONNECT_TIMEOUT_MS, remaining - 400L)
-                    val socket = openRfcommSocket(target, strategy, connectTimeout) ?: continue
+                    val socket = openRfcommSocket(
+                        device = target,
+                        strategy = strategy,
+                        timeoutMs = connectTimeout,
+                        trackAsForeground = false,
+                    ) ?: continue
                     try {
                         val decoder = RedmiBudsProtocol.FrameDecoder()
                         val hsTimeout = minOf(HANDSHAKE_TIMEOUT_MS, maxOf(800L, deadline - SystemClock.uptimeMillis()))
@@ -920,7 +983,13 @@ class BudsController(
                                 INITIAL_TELEMETRY_TIMEOUT_MS,
                                 maxOf(600L, deadline - SystemClock.uptimeMillis()),
                             )
-                            latestTelemetry = fetchInitialTelemetryBlocking(socket, decoder, telemetryBudget)
+                            when (val fetch = fetchInitialTelemetryBlocking(socket, decoder, telemetryBudget)) {
+                                is TelemetryFetchResult.Received -> latestTelemetry = fetch.reading
+                                TelemetryFetchResult.Failed -> {
+                                    lastError = IOException("Initial telemetry timed out")
+                                    continue
+                                }
+                            }
                         }
 
                         val targetLowLatency: Boolean? = explicitLowLatency ?: if (applyAutoLowLatency) true else null
@@ -946,12 +1015,11 @@ class BudsController(
                                     val current = _snapshot.value
                                     val withTelemetry = latestTelemetry?.let { reading ->
                                         lastTelemetryAtMs = SystemClock.elapsedRealtime()
-                                        val (lastCasePct, lastCaseTs) = store.loadLastCaseBattery()
                                         EpochPolicy.applyTelemetryToSnapshot(
                                             base = current,
                                             reading = reading,
-                                            fallbackCasePct = lastCasePct,
-                                            fallbackCaseUpdatedAt = lastCaseTs,
+                                            fallbackCasePct = cachedLastCasePercentage,
+                                            fallbackCaseUpdatedAt = cachedLastCaseUpdatedAt,
                                             nowSecs = System.currentTimeMillis() / 1000L,
                                         )
                                     } ?: current
@@ -971,12 +1039,11 @@ class BudsController(
                             val current = _snapshot.value
                             val withTelemetry = latestTelemetry?.let { reading ->
                                 lastTelemetryAtMs = SystemClock.elapsedRealtime()
-                                val (lastCasePct, lastCaseTs) = store.loadLastCaseBattery()
                                 EpochPolicy.applyTelemetryToSnapshot(
                                     base = current,
                                     reading = reading,
-                                    fallbackCasePct = lastCasePct,
-                                    fallbackCaseUpdatedAt = lastCaseTs,
+                                    fallbackCasePct = cachedLastCasePercentage,
+                                    fallbackCaseUpdatedAt = cachedLastCaseUpdatedAt,
                                     nowSecs = System.currentTimeMillis() / 1000L,
                                 )
                             } ?: current
@@ -1033,23 +1100,28 @@ class BudsController(
         val initialTelemetry: RedmiBudsProtocol.TelemetryReading?,
     )
 
+    private sealed class TelemetryFetchResult {
+        data class Received(val reading: RedmiBudsProtocol.TelemetryReading) : TelemetryFetchResult()
+        data object Failed : TelemetryFetchResult()
+    }
+
     private fun performHandshakeBlocking(
         socket: BluetoothSocket,
         decoder: RedmiBudsProtocol.FrameDecoder,
         timeoutMs: Long,
     ): HandshakeResult {
-        if (!writeToSocket(socket, RedmiBudsProtocol.HANDSHAKE_REQUEST)) {
+        val writeLock = Any()
+        if (!writeToSocket(socket, RedmiBudsProtocol.HANDSHAKE_REQUEST, writeLock)) {
             return HandshakeResult(false, null)
         }
 
         val startMs = SystemClock.uptimeMillis()
         val deadlineMs = startMs + timeoutMs
-        var fallbackSent = false
+        val fallbackSent = AtomicBoolean(false)
 
         val fallbackFuture: ScheduledFuture<*> = watchdogExecutor.schedule({
-            if (!fallbackSent) {
-                fallbackSent = true
-                writeToSocket(socket, RedmiBudsProtocol.BATTERY_REQUEST)
+            if (fallbackSent.compareAndSet(false, true)) {
+                writeToSocket(socket, RedmiBudsProtocol.BATTERY_REQUEST, writeLock)
             }
         }, HANDSHAKE_FALLBACK_DELAY_MS, TimeUnit.MILLISECONDS)
 
@@ -1066,14 +1138,14 @@ class BudsController(
                     break
                 }
                 if (read > 0) {
-                    for (frame in decoder.push(buf.copyOf(read))) {
+                    for (frame in decoder.push(buf, read)) {
                         when (val classified = RedmiBudsProtocol.classifyHandshakeFrame(frame)) {
                             RedmiBudsProtocol.HandshakeFrame.Ack -> {
-                                fallbackSent = true
+                                fallbackSent.set(true)
                                 return HandshakeResult(true, null)
                             }
                             is RedmiBudsProtocol.HandshakeFrame.Telemetry -> {
-                                fallbackSent = true
+                                fallbackSent.set(true)
                                 return HandshakeResult(true, classified.reading)
                             }
                             null -> {}
@@ -1094,9 +1166,9 @@ class BudsController(
         socket: BluetoothSocket,
         decoder: RedmiBudsProtocol.FrameDecoder,
         timeoutMs: Long,
-    ): RedmiBudsProtocol.TelemetryReading? {
+    ): TelemetryFetchResult {
         if (!writeToSocket(socket, RedmiBudsProtocol.BATTERY_REQUEST)) {
-            return null
+            return TelemetryFetchResult.Failed
         }
 
         val deadlineMs = SystemClock.uptimeMillis() + timeoutMs
@@ -1113,20 +1185,20 @@ class BudsController(
                     break
                 }
                 if (read > 0) {
-                    for (frame in decoder.push(buf.copyOf(read))) {
+                    for (frame in decoder.push(buf, read)) {
                         val reading = RedmiBudsProtocol.parseBatteryTelemetry(frame)
                         if (reading != null) {
-                            return reading
+                            return TelemetryFetchResult.Received(reading)
                         }
                     }
                 }
             }
         } catch (_: IOException) {
-            return null
+            return TelemetryFetchResult.Failed
         } finally {
             closeWatchdog.cancel(false)
         }
-        return null
+        return TelemetryFetchResult.Failed
     }
 
     private fun sendLowLatencyOnDedicatedSocket(
@@ -1156,7 +1228,7 @@ class BudsController(
                     break
                 }
                 if (read > 0) {
-                    for (frame in decoder.push(buf.copyOf(read))) {
+                    for (frame in decoder.push(buf, read)) {
                         val telemetry = RedmiBudsProtocol.parseBatteryTelemetry(frame)
                         if (telemetry != null) {
                             onTelemetry(telemetry)
@@ -1182,11 +1254,18 @@ class BudsController(
         device: BluetoothDevice,
         strategy: ConnectStrategy,
         timeoutMs: Long,
+        trackAsForeground: Boolean,
     ): BluetoothSocket? {
         val socket = createSocketForStrategy(device, strategy) ?: return null
-        activeConnectingSocket.set(socket)
+        val connectDone = AtomicBoolean(false)
+        if (trackAsForeground) {
+            activeForegroundConnectingSocket.set(socket)
+        }
         val watchdog = watchdogExecutor.schedule({
-            if (activeConnectingSocket.compareAndSet(socket, null)) {
+            if (connectDone.compareAndSet(false, true)) {
+                if (trackAsForeground) {
+                    activeForegroundConnectingSocket.compareAndSet(socket, null)
+                }
                 runCatching { socket.close() }
             }
         }, timeoutMs, TimeUnit.MILLISECONDS)
@@ -1194,12 +1273,18 @@ class BudsController(
         return try {
             // Never call adapter.cancelDiscovery() because BLUETOOTH_SCAN is intentionally omitted.
             socket.connect()
+            connectDone.set(true)
             watchdog.cancel(false)
-            activeConnectingSocket.compareAndSet(socket, null)
+            if (trackAsForeground) {
+                activeForegroundConnectingSocket.compareAndSet(socket, null)
+            }
             socket
         } catch (ex: Exception) {
+            connectDone.set(true)
             watchdog.cancel(false)
-            activeConnectingSocket.compareAndSet(socket, null)
+            if (trackAsForeground) {
+                activeForegroundConnectingSocket.compareAndSet(socket, null)
+            }
             runCatching { socket.close() }
             Log.d(CTRL_TAG, "Strategy ${strategy.kind} failed: ${ex.message}")
             null
@@ -1228,19 +1313,18 @@ class BudsController(
     }
 
     private fun closeForegroundSocketsOnly() {
-        activeConnectingSocket.getAndSet(null)?.let { runCatching { it.close() } }
+        activeForegroundConnectingSocket.getAndSet(null)?.let { runCatching { it.close() } }
         activeForegroundSocket.getAndSet(null)?.let { runCatching { it.close() } }
     }
 
     private fun applyTelemetry(reading: RedmiBudsProtocol.TelemetryReading) {
         synchronized(stateLock) {
             lastTelemetryAtMs = SystemClock.elapsedRealtime()
-            val (lastCasePct, lastCaseTs) = store.loadLastCaseBattery()
             val next = EpochPolicy.applyTelemetryToSnapshot(
                 base = _snapshot.value,
                 reading = reading,
-                fallbackCasePct = lastCasePct,
-                fallbackCaseUpdatedAt = lastCaseTs,
+                fallbackCasePct = cachedLastCasePercentage,
+                fallbackCaseUpdatedAt = cachedLastCaseUpdatedAt,
                 nowSecs = System.currentTimeMillis() / 1000L,
             )
             updateSnapshotLocked(next)
@@ -1256,9 +1340,8 @@ class BudsController(
     private fun markDisconnectedLocked(reason: DisconnectedReason): DeviceSnapshot {
         lastTelemetryAtMs = 0L
         val current = _snapshot.value
-        val (lastCasePct, lastCaseTs) = store.loadLastCaseBattery()
-        val preservedPct = current.caseBattery.percentage ?: lastCasePct
-        val preservedTs = current.caseBattery.lastUpdatedAt ?: lastCaseTs
+        val preservedPct = current.caseBattery.percentage ?: cachedLastCasePercentage
+        val preservedTs = current.caseBattery.lastUpdatedAt ?: cachedLastCaseUpdatedAt
         epoch = EpochState(
             connected = false,
             lowLatencyEnabled = null,
@@ -1276,6 +1359,10 @@ class BudsController(
     }
 
     private fun updateSnapshotLocked(next: DeviceSnapshot): DeviceSnapshot {
+        if (next.caseBattery.percentage != null) {
+            cachedLastCasePercentage = next.caseBattery.percentage
+            cachedLastCaseUpdatedAt = next.caseBattery.lastUpdatedAt
+        }
         val current = _snapshot.value
         if (next != current) {
             _snapshot.value = next

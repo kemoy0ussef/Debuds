@@ -12,9 +12,11 @@ use debuds_core::model::{AppStateSnapshot, ConnectionStatus};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
+use crate::autostart;
 use crate::launcher;
 
 const BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(180);
+const POPUP_SPAWN_GUARD: Duration = Duration::from_millis(500);
 
 struct ConnectedClient {
     role: UiRole,
@@ -25,6 +27,7 @@ pub struct IpcHub {
     clients: Mutex<HashMap<u64, ConnectedClient>>,
     next_client_id: AtomicU64,
     last_popup_closed_at: Mutex<Option<Instant>>,
+    popup_spawn_in_flight_at: Mutex<Option<Instant>>,
 }
 
 impl IpcHub {
@@ -33,6 +36,7 @@ impl IpcHub {
             clients: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             last_popup_closed_at: Mutex::new(None),
+            popup_spawn_in_flight_at: Mutex::new(None),
         })
     }
 
@@ -55,6 +59,11 @@ impl IpcHub {
             && let Some(client) = guard.get_mut(&client_id)
         {
             client.role = role;
+        }
+        if role == UiRole::Popup
+            && let Ok(mut in_flight) = self.popup_spawn_in_flight_at.lock()
+        {
+            *in_flight = None;
         }
     }
 
@@ -119,18 +128,31 @@ impl IpcHub {
     }
 
     pub fn toggle_popup(&self, anchor: Option<(i32, i32, i32, i32)>) {
+        self.toggle_popup_with(|| launcher::spawn_ui_popup(anchor));
+    }
+
+    fn toggle_popup_with<F: FnOnce()>(&self, spawn: F) -> bool {
         if self.dismiss_popups() {
-            return;
+            return false;
         }
         if let Ok(mut stamp) = self.last_popup_closed_at.lock()
             && let Some(closed_at) = *stamp
         {
             if closed_at.elapsed() <= BLUR_TOGGLE_DEBOUNCE {
-                return;
+                return false;
             }
             *stamp = None;
         }
-        launcher::spawn_ui_popup(anchor);
+        if let Ok(mut in_flight) = self.popup_spawn_in_flight_at.lock() {
+            if let Some(started_at) = *in_flight
+                && started_at.elapsed() < POPUP_SPAWN_GUARD
+            {
+                return false;
+            }
+            *in_flight = Some(Instant::now());
+        }
+        spawn();
+        true
     }
 
     pub fn broadcast_shutdown(&self) {
@@ -301,33 +323,79 @@ async fn handle_client_stream<S>(
                 });
             }
             ClientRequest::SetAutoLowLatency { enabled } => {
-                let res = controller.set_auto_low_latency(enabled);
-                let _ = out_tx.send(match res {
-                    Ok(_) => ServerMessage::CommandResult {
-                        id: msg.id,
-                        ok: true,
-                        error: None,
-                    },
-                    Err(err) => ServerMessage::CommandResult {
-                        id: msg.id,
-                        ok: false,
-                        error: Some(err),
-                    },
+                let ctrl = controller.clone();
+                let reply_tx = out_tx.clone();
+                let req_id = msg.id;
+                tokio::spawn(async move {
+                    let res =
+                        tokio::task::spawn_blocking(move || ctrl.set_auto_low_latency(enabled))
+                            .await
+                            .unwrap_or_else(|_| Err("Unable to save preference".to_string()));
+                    let _ = reply_tx.send(match res {
+                        Ok(_) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: true,
+                            error: None,
+                        },
+                        Err(err) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: false,
+                            error: Some(err),
+                        },
+                    });
+                });
+            }
+            ClientRequest::SetLaunchAtLogin { enabled } => {
+                let ctrl = controller.clone();
+                let reply_tx = out_tx.clone();
+                let req_id = msg.id;
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = autostart::sync_autostart(enabled) {
+                            debuds_core::logging::log_error(
+                                "autostart",
+                                &format!("sync_autostart({enabled}) failed: {err}"),
+                            );
+                            return Err(err);
+                        }
+                        ctrl.set_launch_at_login(enabled)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Unable to update autostart setting".to_string()));
+                    let _ = reply_tx.send(match res {
+                        Ok(_) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: true,
+                            error: None,
+                        },
+                        Err(err) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: false,
+                            error: Some(err),
+                        },
+                    });
                 });
             }
             ClientRequest::SetTheme { mode } => {
-                let res = controller.set_theme(mode);
-                let _ = out_tx.send(match res {
-                    Ok(_) => ServerMessage::CommandResult {
-                        id: msg.id,
-                        ok: true,
-                        error: None,
-                    },
-                    Err(err) => ServerMessage::CommandResult {
-                        id: msg.id,
-                        ok: false,
-                        error: Some(err),
-                    },
+                let ctrl = controller.clone();
+                let reply_tx = out_tx.clone();
+                let req_id = msg.id;
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || ctrl.set_theme(mode))
+                        .await
+                        .unwrap_or_else(|_| Err("Unable to save preference".to_string()));
+                    let _ = reply_tx.send(match res {
+                        Ok(_) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: true,
+                            error: None,
+                        },
+                        Err(err) => ServerMessage::CommandResult {
+                            id: req_id,
+                            ok: false,
+                            error: Some(err),
+                        },
+                    });
                 });
             }
             ClientRequest::RetryConnection => {
@@ -405,6 +473,7 @@ pub async fn serve_windows_pipe_at(
 
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(pipe_name)?;
 
     loop {
@@ -420,7 +489,9 @@ pub async fn serve_windows_pipe_at(
                         let connected = server;
                         // Create the next pipe instance immediately so concurrent UI clients
                         // (e.g. Main + Popup) can connect without waiting.
-                        server = ServerOptions::new().create(pipe_name)?;
+                        server = ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(pipe_name)?;
                         let hub_clone = hub.clone();
                         let ctrl_clone = controller.clone();
                         let quit_clone = quit_tx.clone();
@@ -458,6 +529,7 @@ pub async fn serve_unix_socket_at(
     quit_tx: mpsc::UnboundedSender<()>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
     if let Some(parent) = path.parent() {
@@ -465,6 +537,7 @@ pub async fn serve_unix_socket_at(
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 
     loop {
         tokio::select! {
@@ -724,7 +797,12 @@ mod tests {
         .expect("encode");
         obs_w.write_all(theme_req.as_bytes()).await.expect("write");
 
-        let theme_ack = read_msg(&mut obs_reader).await;
+        let theme_ack = loop {
+            let msg = read_msg(&mut obs_reader).await;
+            if !matches!(msg, ServerMessage::State(_)) {
+                break msg;
+            }
+        };
         assert_eq!(
             theme_ack,
             ServerMessage::CommandResult {
@@ -769,5 +847,38 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
         state_forwarder.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn popup_spawn_guard_blocks_double_click_and_clears_on_popup_subscribe() {
+        let hub = IpcHub::new();
+        let mut spawns = 0usize;
+
+        // First toggle starts spawn
+        assert!(hub.toggle_popup_with(|| spawns += 1));
+        assert_eq!(spawns, 1);
+
+        // Immediate second toggle within 500ms is ignored while spawn is in flight
+        assert!(!hub.toggle_popup_with(|| spawns += 1));
+        assert_eq!(spawns, 1);
+
+        // Once a Popup client subscribes, the in-flight guard clears
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cid = hub.register_client(tx);
+        hub.set_client_role(cid, UiRole::Popup);
+        assert!(hub.popup_spawn_in_flight_at.lock().expect("lock").is_none());
+
+        // Toggling while popup is connected dismisses it rather than spawning
+        assert!(!hub.toggle_popup_with(|| spawns += 1));
+        assert_eq!(spawns, 1);
+        assert_eq!(rx.try_recv().ok(), Some(ServerMessage::DismissPopup));
+
+        // Simulate expired in-flight timestamp (> 500ms) after popup closes
+        hub.unregister_client(cid);
+        *hub.last_popup_closed_at.lock().expect("lock") = None;
+        *hub.popup_spawn_in_flight_at.lock().expect("lock") =
+            Some(Instant::now() - POPUP_SPAWN_GUARD - Duration::from_millis(10));
+        assert!(hub.toggle_popup_with(|| spawns += 1));
+        assert_eq!(spawns, 2);
     }
 }

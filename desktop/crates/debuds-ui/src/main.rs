@@ -67,6 +67,7 @@ fn main() {
             platform::run(mode, client, rx, initial_state, pending_messages);
         }
         ConnectOutcome::Failed => {
+            debuds_core::logging::log_error("ui", "failed to connect to debuds-daemon IPC");
             std::process::exit(1);
         }
     }

@@ -108,3 +108,32 @@ data class EpochState(
     val manualOverrideInEpoch: Boolean = false,
     val targetAddress: String? = null,
 )
+
+/**
+ * Projection of [DeviceSnapshot] used to deduplicate widget and Quick Settings tile refreshes.
+ * Ignores live 5-second [CaseBattery.lastUpdatedAt] ticks while preserving all meaningful state
+ * transitions and stale (non-live) case timestamp changes.
+ */
+data class SurfaceChangeKey(
+    val status: ConnectionStatus,
+    val reason: DisconnectedReason?,
+    val left: EarbudBattery?,
+    val right: EarbudBattery?,
+    val casePercentage: Int?,
+    val caseCharging: Boolean,
+    val caseIsLive: Boolean,
+    val staleCaseUpdatedAt: Long?,
+    val lowLatency: LowLatencyState,
+)
+
+fun DeviceSnapshot.toSurfaceChangeKey(): SurfaceChangeKey = SurfaceChangeKey(
+    status = status,
+    reason = reason,
+    left = left,
+    right = right,
+    casePercentage = caseBattery.percentage,
+    caseCharging = caseBattery.isCharging,
+    caseIsLive = caseBattery.isLive,
+    staleCaseUpdatedAt = if (caseBattery.isLive) null else caseBattery.lastUpdatedAt,
+    lowLatency = lowLatency,
+)

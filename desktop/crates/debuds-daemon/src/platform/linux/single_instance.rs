@@ -35,5 +35,6 @@ fn lock_file_path() -> PathBuf {
     {
         return PathBuf::from(dir).join("debuds-daemon-v1.lock");
     }
-    PathBuf::from("/tmp/debuds-daemon-v1.lock")
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/debuds-daemon-v1-{uid}.lock"))
 }

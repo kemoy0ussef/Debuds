@@ -76,6 +76,24 @@ pub fn render_ui(
         );
     }
 
+    if let (Some(launch_row), Some(launch_sw)) =
+        (layout.launch_at_login_row, layout.launch_at_login_switch)
+    {
+        draw_toggle_row(
+            launch_row,
+            launch_sw,
+            "Start at login",
+            "Run Debuds quietly in the background",
+            model.state.launch_at_login,
+            true,
+            model.hovered == Some(ControlId::LaunchAtLoginSwitch),
+            s,
+            palette,
+            fonts,
+            pixmap,
+        );
+    }
+
     if let (Some(theme_row), Some(container), Some(segments)) = (
         layout.theme_row,
         layout.theme_container,
@@ -726,6 +744,7 @@ mod tests {
         let state = AppStateSnapshot {
             device,
             auto_low_latency: true,
+            launch_at_login: false,
             theme: if dark {
                 ThemeMode::Dark
             } else {

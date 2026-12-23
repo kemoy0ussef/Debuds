@@ -170,10 +170,22 @@ object WidgetUpdater {
         val palette = WidgetPalette.resolve(appContext, container.store.isDarkTheme(appContext))
         val manager = AppWidgetManager.getInstance(appContext) ?: return
 
-        updateCompactBatteryWidgets(appContext, manager, snapshot, palette)
-        updateFullCompanionWidgets(appContext, manager, snapshot, palette)
-        updateSquareBatteryWidgets(appContext, manager, snapshot, palette)
-        updateLowLatencyButtonWidgets(appContext, manager, snapshot, palette)
+        updateWidgetsForProvider(appContext, manager, CompactBatteryWidgetProvider::class.java) { options ->
+            val widthDp = resolveEffectiveWidthDp(appContext, options, defaultDp = 250)
+            buildCompactBatteryViews(appContext, snapshot, palette, widthDp)
+        }
+        updateWidgetsForProvider(appContext, manager, FullCompanionWidgetProvider::class.java) { options ->
+            val heightDp = resolveEffectiveHeightDp(appContext, options, defaultDp = 150)
+            buildFullCompanionViews(appContext, snapshot, palette, heightDp)
+        }
+        updateWidgetsForProvider(appContext, manager, SquareBatteryWidgetProvider::class.java) { options ->
+            val heightDp = resolveEffectiveHeightDp(appContext, options, defaultDp = 150)
+            buildSquareBatteryViews(appContext, snapshot, palette, heightDp)
+        }
+        updateWidgetsForProvider(appContext, manager, LowLatencyButtonWidgetProvider::class.java) { options ->
+            val widthDp = resolveEffectiveWidthDp(appContext, options, defaultDp = 110)
+            buildLowLatencyButtonViews(appContext, snapshot, palette, widthDp)
+        }
     }
 
     fun updateCompactBatteryWidget(
@@ -236,55 +248,15 @@ object WidgetUpdater {
         manager.updateAppWidget(widgetId, views)
     }
 
-    private fun updateCompactBatteryWidgets(
+    private fun updateWidgetsForProvider(
         context: Context,
         manager: AppWidgetManager,
-        snapshot: DeviceSnapshot,
-        palette: WidgetPalette,
+        providerClass: Class<*>,
+        buildViews: (Bundle) -> RemoteViews,
     ) {
-        val ids = manager.getAppWidgetIds(ComponentName(context, CompactBatteryWidgetProvider::class.java))
+        val ids = manager.getAppWidgetIds(ComponentName(context, providerClass))
         for (id in ids) {
-            val widthDp = resolveEffectiveWidthDp(context, manager.getAppWidgetOptions(id), defaultDp = 250)
-            manager.updateAppWidget(id, buildCompactBatteryViews(context, snapshot, palette, widthDp))
-        }
-    }
-
-    private fun updateFullCompanionWidgets(
-        context: Context,
-        manager: AppWidgetManager,
-        snapshot: DeviceSnapshot,
-        palette: WidgetPalette,
-    ) {
-        val ids = manager.getAppWidgetIds(ComponentName(context, FullCompanionWidgetProvider::class.java))
-        for (id in ids) {
-            val heightDp = resolveEffectiveHeightDp(context, manager.getAppWidgetOptions(id), defaultDp = 150)
-            manager.updateAppWidget(id, buildFullCompanionViews(context, snapshot, palette, heightDp))
-        }
-    }
-
-    private fun updateSquareBatteryWidgets(
-        context: Context,
-        manager: AppWidgetManager,
-        snapshot: DeviceSnapshot,
-        palette: WidgetPalette,
-    ) {
-        val ids = manager.getAppWidgetIds(ComponentName(context, SquareBatteryWidgetProvider::class.java))
-        for (id in ids) {
-            val heightDp = resolveEffectiveHeightDp(context, manager.getAppWidgetOptions(id), defaultDp = 150)
-            manager.updateAppWidget(id, buildSquareBatteryViews(context, snapshot, palette, heightDp))
-        }
-    }
-
-    private fun updateLowLatencyButtonWidgets(
-        context: Context,
-        manager: AppWidgetManager,
-        snapshot: DeviceSnapshot,
-        palette: WidgetPalette,
-    ) {
-        val ids = manager.getAppWidgetIds(ComponentName(context, LowLatencyButtonWidgetProvider::class.java))
-        for (id in ids) {
-            val widthDp = resolveEffectiveWidthDp(context, manager.getAppWidgetOptions(id), defaultDp = 110)
-            manager.updateAppWidget(id, buildLowLatencyButtonViews(context, snapshot, palette, widthDp))
+            manager.updateAppWidget(id, buildViews(manager.getAppWidgetOptions(id)))
         }
     }
 

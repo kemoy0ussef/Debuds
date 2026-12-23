@@ -2,6 +2,7 @@ package com.ky598.debuds
 
 import android.app.Application
 import android.app.UiModeManager
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -13,11 +14,14 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.ky598.debuds.background.BatteryRefreshWorker
+import com.ky598.debuds.background.ConnectRetryWorker
 import com.ky598.debuds.protocol.ConnectionStatus
 import com.ky598.debuds.protocol.ThemeMode
+import com.ky598.debuds.protocol.toSurfaceChangeKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -87,6 +91,24 @@ class DebudsApplication : Application() {
                         surfaces.updateAllWidgets(this@DebudsApplication)
                     }
                 }
+
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(
+                        BluetoothAdapter.EXTRA_STATE,
+                        BluetoothAdapter.ERROR,
+                    )
+                    if (state == BluetoothAdapter.STATE_OFF ||
+                        state == BluetoothAdapter.STATE_TURNING_OFF
+                    ) {
+                        ConnectRetryWorker.cancel(this@DebudsApplication)
+                        BatteryRefreshWorker.cancel(this@DebudsApplication)
+                        controller.onAdapterDisabled()
+                    } else if (state == BluetoothAdapter.STATE_ON) {
+                        refreshExecutor.execute {
+                            controller.onAdapterEnabled()
+                        }
+                    }
+                }
             }
         }
     }
@@ -105,11 +127,22 @@ class DebudsApplication : Application() {
         val surfaces = container.surfaceCoordinator
 
         appScope.launch {
-            controller.snapshot.drop(1).collect { snapshot ->
-                surfaces.updateAllWidgets(this@DebudsApplication)
-                surfaces.requestTileRefresh(this@DebudsApplication)
-                BatteryRefreshWorker.syncSchedule(this@DebudsApplication, snapshot)
-            }
+            controller.snapshot
+                .distinctUntilChangedBy { it.toSurfaceChangeKey() }
+                .drop(1)
+                .collect {
+                    surfaces.updateAllWidgets(this@DebudsApplication)
+                    surfaces.requestTileRefresh(this@DebudsApplication)
+                }
+        }
+
+        appScope.launch {
+            controller.snapshot
+                .distinctUntilChangedBy { it.status == ConnectionStatus.CONNECTED }
+                .drop(1)
+                .collect { snapshot ->
+                    BatteryRefreshWorker.syncSchedule(this@DebudsApplication, snapshot)
+                }
         }
 
         appScope.launch {
@@ -126,6 +159,7 @@ class DebudsApplication : Application() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(ACTION_BT_BATTERY_LEVEL_CHANGED)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
         runCatching {
             ContextCompat.registerReceiver(

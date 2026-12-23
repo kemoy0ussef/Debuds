@@ -2,6 +2,7 @@ package com.ky598.debuds.protocol
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -156,5 +157,70 @@ class EpochPolicyTest {
         assertEquals("4 months ago", EpochPolicy.formatRelativeTime(baseSecs, baseMs + 4 * 2_592_000_000L))
         assertEquals("1 year ago", EpochPolicy.formatRelativeTime(baseSecs, baseMs + 31_536_000_000L))
         assertEquals("2 years ago", EpochPolicy.formatRelativeTime(baseSecs, baseMs + 2 * 31_536_000_000L))
+    }
+
+    @Test
+    fun surfaceChangeKeyIgnoresLiveCaseTimestampTicksButDetectsRealChanges() {
+        val base = DeviceSnapshot(
+            status = ConnectionStatus.CONNECTED,
+            reason = null,
+            left = EarbudBattery(percentage = 85, isCharging = false),
+            right = EarbudBattery(percentage = 90, isCharging = true),
+            caseBattery = CaseBattery(
+                percentage = 70,
+                isCharging = false,
+                isLive = true,
+                lastUpdatedAt = 1_700_000_000L,
+            ),
+            lowLatency = LowLatencyState(enabled = true, pending = false),
+        )
+
+        // 5-second live case timestamp tick produces an identical surface key
+        val afterLiveTick = base.copy(
+            caseBattery = base.caseBattery.copy(lastUpdatedAt = 1_700_000_005L),
+        )
+        assertEquals(base.toSurfaceChangeKey(), afterLiveTick.toSurfaceChangeKey())
+
+        // Any meaningful change produces a distinct surface key
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(left = EarbudBattery(percentage = 84, isCharging = false)).toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(right = EarbudBattery(percentage = 90, isCharging = false)).toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(caseBattery = base.caseBattery.copy(percentage = 69)).toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(caseBattery = base.caseBattery.copy(isCharging = true)).toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(caseBattery = base.caseBattery.copy(isLive = false)).toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(status = ConnectionStatus.DISCONNECTED, reason = DisconnectedReason.WAITING)
+                .toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(lowLatency = LowLatencyState(enabled = false, pending = false))
+                .toSurfaceChangeKey(),
+        )
+        assertNotEquals(
+            base.toSurfaceChangeKey(),
+            base.copy(lowLatency = LowLatencyState(enabled = true, pending = true))
+                .toSurfaceChangeKey(),
+        )
+
+        // Non-live (stale) case timestamp changes ARE preserved in the key
+        val staleA = base.copy(caseBattery = base.caseBattery.copy(isLive = false, lastUpdatedAt = 1000L))
+        val staleB = base.copy(caseBattery = base.caseBattery.copy(isLive = false, lastUpdatedAt = 2000L))
+        assertNotEquals(staleA.toSurfaceChangeKey(), staleB.toSurfaceChangeKey())
     }
 }

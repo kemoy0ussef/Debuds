@@ -122,7 +122,7 @@ object EpochPolicy {
     }
 
     /**
-     * Formats elapsed time since [unixSeconds] relative to [nowMs], matching src/lib/format-relative-time.ts.
+     * Formats elapsed time since [unixSeconds] relative to [nowMs].
      */
     fun formatRelativeTime(unixSeconds: Long, nowMs: Long): String {
         val diffSeconds = (nowMs / 1000L - unixSeconds).coerceAtLeast(0L)

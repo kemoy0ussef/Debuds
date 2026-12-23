@@ -1,18 +1,16 @@
 use debuds_core::transport::BluetoothAddress;
 
-#[allow(dead_code)]
 const TARGET_DEVICE_NAME: &str = "redmi buds 6 play";
 
 /// Converts a canonical `BluetoothAddress` (`AA:BB:CC:DD:EE:FF`) into Linux kernel
 /// `sockaddr_rc.rc_bdaddr` byte order (reversed: `[FF, EE, DD, CC, BB, AA]`).
-#[allow(dead_code)]
 pub const fn bdaddr_from_bluetooth_address(addr: BluetoothAddress) -> [u8; 6] {
     let b = addr.0;
     [b[5], b[4], b[3], b[2], b[1], b[0]]
 }
 
 /// Converts a Linux kernel `sockaddr_rc.rc_bdaddr` back into canonical `BluetoothAddress`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const fn bluetooth_address_from_bdaddr(bdaddr: [u8; 6]) -> BluetoothAddress {
     BluetoothAddress([
         bdaddr[5], bdaddr[4], bdaddr[3], bdaddr[2], bdaddr[1], bdaddr[0],
@@ -21,7 +19,6 @@ pub const fn bluetooth_address_from_bdaddr(bdaddr: [u8; 6]) -> BluetoothAddress 
 
 /// Checks whether a BlueZ `Device1` Name/Alias matches `"redmi buds 6 play"` case-insensitively.
 /// Returns `Some(true)` for an exact match, `Some(false)` for a substring match, or `None`.
-#[allow(dead_code)]
 pub fn parse_bluez_device_match(name: Option<&str>, alias: Option<&str>) -> Option<bool> {
     let mut matched = false;
     for candidate in [name, alias].into_iter().flatten() {
@@ -38,7 +35,6 @@ pub fn parse_bluez_device_match(name: Option<&str>, alias: Option<&str>) -> Opti
 
 /// Maps XDG Desktop Portal `org.freedesktop.appearance` `color-scheme` uint32:
 /// `1` = prefer dark (`Some(true)`), `2` = prefer light (`Some(false)`), `0` = no preference (`None`).
-#[allow(dead_code)]
 pub const fn parse_portal_color_scheme(value: u32) -> Option<bool> {
     match value {
         1 => Some(true),

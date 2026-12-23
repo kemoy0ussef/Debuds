@@ -2,7 +2,7 @@ package com.ky598.debuds.protocol
 
 /**
  * Pure Kotlin implementation of the Redmi Buds 6 Play RFCOMM protocol,
- * matching src-tauri/src/protocol.rs byte-for-byte.
+ * matching the shared desktop/Android protocol specification byte-for-byte.
  */
 object RedmiBudsProtocol {
     const val PREAMBLE_0: Int = 0xFE
@@ -98,12 +98,13 @@ object RedmiBudsProtocol {
         private var buf = ByteArray(initialCapacity.coerceAtLeast(PREAMBLE_LEN))
         private var len = 0
 
-        fun push(chunk: ByteArray): List<Frame> {
-            if (chunk.isEmpty()) {
+        fun push(chunk: ByteArray, length: Int = chunk.size): List<Frame> {
+            val effectiveLen = length.coerceAtMost(chunk.size)
+            if (effectiveLen <= 0) {
                 return emptyList()
             }
 
-            if (len + chunk.size > MAX_BUFFER_LEN) {
+            if (len + effectiveLen > MAX_BUFFER_LEN) {
                 val tailKeep = minOf(len, PREAMBLE_LEN - 1)
                 if (tailKeep > 0) {
                     System.arraycopy(buf, len - tailKeep, buf, 0, tailKeep)
@@ -111,21 +112,21 @@ object RedmiBudsProtocol {
                 len = tailKeep
             }
 
-            if (len + chunk.size > MAX_BUFFER_LEN) {
-                if (chunk.size >= MAX_BUFFER_LEN) {
-                    val start = chunk.size - MAX_BUFFER_LEN
+            if (len + effectiveLen > MAX_BUFFER_LEN) {
+                if (effectiveLen >= MAX_BUFFER_LEN) {
+                    val start = effectiveLen - MAX_BUFFER_LEN
                     ensureCapacity(MAX_BUFFER_LEN)
                     System.arraycopy(chunk, start, buf, 0, MAX_BUFFER_LEN)
                     len = MAX_BUFFER_LEN
                 } else {
-                    ensureCapacity(chunk.size)
-                    System.arraycopy(chunk, 0, buf, 0, chunk.size)
-                    len = chunk.size
+                    ensureCapacity(effectiveLen)
+                    System.arraycopy(chunk, 0, buf, 0, effectiveLen)
+                    len = effectiveLen
                 }
             } else {
-                ensureCapacity(len + chunk.size)
-                System.arraycopy(chunk, 0, buf, len, chunk.size)
-                len += chunk.size
+                ensureCapacity(len + effectiveLen)
+                System.arraycopy(chunk, 0, buf, len, effectiveLen)
+                len += effectiveLen
             }
 
             val frames = ArrayList<Frame>()

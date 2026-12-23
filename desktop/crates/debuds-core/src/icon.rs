@@ -1,15 +1,10 @@
 pub const TRAY_ICON_SIZE: usize = 32;
 const SAMPLES: usize = 4;
 
-/// Renders a crisp, supersampled 32x32 monochrome earbud-pair tray icon with high contrast
-/// for either a light taskbar (dark ink) or dark taskbar (white ink).
-pub fn render_tray_icon_rgba(light_taskbar: bool) -> Vec<u8> {
-    let (r, g, b) = if light_taskbar {
-        (23u8, 23u8, 23u8)
-    } else {
-        (250u8, 250u8, 250u8)
-    };
-
+/// Renders a crisp, supersampled 32x32 earbud-pair icon in straight-alpha RGBA
+/// using the specified foreground RGB ink color.
+pub fn render_earbud_icon_rgba(rgb: [u8; 3]) -> Vec<u8> {
+    let [r, g, b] = rgb;
     let mut rgba = vec![0u8; TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4];
     for py in 0..TRAY_ICON_SIZE {
         for px in 0..TRAY_ICON_SIZE {
@@ -38,6 +33,17 @@ pub fn render_tray_icon_rgba(light_taskbar: bool) -> Vec<u8> {
     rgba
 }
 
+/// Renders a crisp, supersampled 32x32 monochrome earbud-pair tray icon with high contrast
+/// for either a light taskbar (dark ink) or dark taskbar (white ink).
+pub fn render_tray_icon_rgba(light_taskbar: bool) -> Vec<u8> {
+    let rgb = if light_taskbar {
+        [23u8, 23u8, 23u8]
+    } else {
+        [250u8, 250u8, 250u8]
+    };
+    render_earbud_icon_rgba(rgb)
+}
+
 /// Converts straight-alpha RGBA bytes into premultiplied BGRA bytes for Win32 32-bit DIB `HICON`.
 pub fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
@@ -52,7 +58,6 @@ pub fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Converts straight-alpha RGBA bytes into big-endian ARGB32 bytes for Linux `StatusNotifierItem`.
-#[allow(dead_code)]
 pub fn rgba_to_argb_be(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {

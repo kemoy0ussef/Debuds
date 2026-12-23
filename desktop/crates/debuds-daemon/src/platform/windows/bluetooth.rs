@@ -15,17 +15,20 @@ use windows::Win32::Devices::Bluetooth::{
     AF_BTH, BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
     BTHPROTO_RFCOMM, BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
     BluetoothFindNextDevice, BluetoothFindNextRadio, BluetoothFindRadioClose,
-    GUID_BLUETOOTH_HCI_EVENT, GUID_BLUETOOTH_L2CAP_EVENT, GUID_BLUETOOTH_RADIO_IN_RANGE,
-    GUID_BLUETOOTH_RADIO_OUT_OF_RANGE, GUID_BTHPORT_DEVICE_INTERFACE, SOCKADDR_BTH,
+    BluetoothIsConnectable, GUID_BLUETOOTH_HCI_EVENT, GUID_BLUETOOTH_L2CAP_EVENT,
+    GUID_BLUETOOTH_RADIO_IN_RANGE, GUID_BLUETOOTH_RADIO_OUT_OF_RANGE,
+    GUID_BTHPORT_DEVICE_INTERFACE, SOCKADDR_BTH,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Networking::WinSock::{
-    FD_SET, FIONBIO, INVALID_SOCKET, SD_BOTH, SEND_RECV_FLAGS, SO_ERROR, SOCK_STREAM, SOCKADDR,
-    SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL, WSADATA, WSAEINPROGRESS, WSAEWOULDBLOCK,
-    WSAGetLastError, WSAStartup, closesocket, getsockopt, ioctlsocket, recv, select, send,
-    shutdown, socket,
+    FD_CLOSE, FD_READ, FD_SET, FIONBIO, INVALID_SOCKET, SD_BOTH, SEND_RECV_FLAGS, SO_ERROR,
+    SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL, WSA_INFINITE, WSACloseEvent,
+    WSACreateEvent, WSADATA, WSAEINPROGRESS, WSAEVENT, WSAEWOULDBLOCK, WSAEnumNetworkEvents,
+    WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, WSASetEvent, WSAStartup,
+    WSAWaitForMultipleEvents, closesocket, getsockopt, ioctlsocket, recv, select, send, shutdown,
+    socket,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -49,7 +52,7 @@ const TARGET_DEVICE_NAME: &str = "redmi buds 6 play";
 const RFCOMM_CHANNEL: u32 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(4500);
 const CONNECT_POLL_SLICE_US: i32 = 200_000;
-const READER_POLL_SLICE_US: i32 = 250_000;
+const SEND_WAIT_TIMEOUT_US: i32 = 500_000;
 
 static WINSOCK_INIT: OnceLock<Result<(), i32>> = OnceLock::new();
 
@@ -107,6 +110,36 @@ struct PairedCandidate {
 fn decode_utf16_name(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn has_powered_bluetooth_radio() -> bool {
+    let params = BLUETOOTH_FIND_RADIO_PARAMS {
+        dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+    };
+    let mut radio_handle = HANDLE::default();
+    let Ok(find_handle) = (unsafe { BluetoothFindFirstRadio(&params, &mut radio_handle) }) else {
+        return false;
+    };
+
+    let mut any_powered = false;
+    loop {
+        if !radio_handle.is_invalid() {
+            if unsafe { BluetoothIsConnectable(Some(radio_handle)) }.as_bool() {
+                any_powered = true;
+            }
+            unsafe {
+                let _ = CloseHandle(radio_handle);
+            }
+        }
+        let mut next_radio = HANDLE::default();
+        if unsafe { BluetoothFindNextRadio(find_handle, &mut next_radio) }.is_err() {
+            break;
+        }
+        radio_handle = next_radio;
+    }
+
+    let _ = unsafe { BluetoothFindRadioClose(find_handle) };
+    any_powered
 }
 
 fn discover_paired_candidates() -> Vec<PairedCandidate> {
@@ -417,12 +450,14 @@ impl WindowsEventWatcher {
     ) -> Self {
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let hwnd_for_thread = hwnd_slot.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
         let handle = std::thread::Builder::new()
             .name("debuds-win-bt-events".into())
             .spawn(move || {
                 let class_name = w!("DebudsBtEventTopLevelWindow");
                 let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+                    let _ = ready_tx.send(false);
                     return;
                 };
                 let hinstance = HINSTANCE(module.0);
@@ -435,6 +470,7 @@ impl WindowsEventWatcher {
                 };
                 let atom = unsafe { RegisterClassW(&wnd_class) };
                 if atom == 0 {
+                    let _ = ready_tx.send(false);
                     return;
                 }
 
@@ -469,10 +505,12 @@ impl WindowsEventWatcher {
                         drop(Box::from_raw(state_ptr));
                         let _ = UnregisterClassW(class_name, Some(hinstance));
                     }
+                    let _ = ready_tx.send(false);
                     return;
                 };
 
                 hwnd_for_thread.store(hwnd.0 as isize, Ordering::Release);
+                let _ = ready_tx.send(true);
 
                 let installed_ptr =
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut EventWindowState;
@@ -494,6 +532,10 @@ impl WindowsEventWatcher {
                 let _ = unsafe { UnregisterClassW(class_name, Some(hinstance)) };
             })
             .ok();
+
+        if handle.is_some() {
+            let _ = ready_rx.recv();
+        }
 
         Self {
             hwnd: hwnd_slot,
@@ -653,10 +695,26 @@ fn send_all_blocking(sock: SOCKET, data: &[u8]) -> Result<(), ()> {
     let mut offset = 0;
     while offset < data.len() {
         let sent = unsafe { send(sock, &data[offset..], SEND_RECV_FLAGS(0)) };
-        if sent <= 0 {
-            return Err(());
+        if sent > 0 {
+            offset += sent as usize;
+            continue;
         }
-        offset += sent as usize;
+        if sent == SOCKET_ERROR && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+            let mut write_fds = FD_SET {
+                fd_count: 1,
+                fd_array: [INVALID_SOCKET; 64],
+            };
+            write_fds.fd_array[0] = sock;
+            let timeout = TIMEVAL {
+                tv_sec: 0,
+                tv_usec: SEND_WAIT_TIMEOUT_US,
+            };
+            let ready = unsafe { select(0, None, Some(&mut write_fds), None, Some(&timeout)) };
+            if ready > 0 {
+                continue;
+            }
+        }
+        return Err(());
     }
     Ok(())
 }
@@ -664,13 +722,24 @@ fn send_all_blocking(sock: SOCKET, data: &[u8]) -> Result<(), ()> {
 struct WindowsSocketInner {
     sock: AtomicUsize,
     stop_flag: AtomicBool,
+    stop_event: AtomicIsize,
     write_lock: Mutex<()>,
     reader_join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WindowsSocketInner {
+    fn signal_stop_event(&self) {
+        let raw_ev = self.stop_event.load(Ordering::Acquire);
+        if raw_ev != 0 {
+            unsafe {
+                let _ = WSASetEvent(WSAEVENT(raw_ev));
+            }
+        }
+    }
+
     fn close_blocking(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.signal_stop_event();
 
         let raw = self.sock.load(Ordering::Acquire);
         if raw != INVALID_SOCKET.0 {
@@ -691,6 +760,17 @@ impl WindowsSocketInner {
         if raw_to_close != INVALID_SOCKET.0 {
             unsafe {
                 let _ = closesocket(SOCKET(raw_to_close));
+            }
+        }
+    }
+}
+
+impl Drop for WindowsSocketInner {
+    fn drop(&mut self) {
+        let raw_ev = self.stop_event.swap(0, Ordering::AcqRel);
+        if raw_ev != 0 {
+            unsafe {
+                let _ = WSACloseEvent(WSAEVENT(raw_ev));
             }
         }
     }
@@ -766,9 +846,19 @@ impl BluetoothTransport for WindowsTransport {
     }
 
     async fn probe(&self) -> TransportProbe {
-        let candidates = tokio::task::spawn_blocking(discover_paired_candidates)
-            .await
-            .unwrap_or_default();
+        let (powered, candidates) = tokio::task::spawn_blocking(|| {
+            if !has_powered_bluetooth_radio() {
+                (false, Vec::new())
+            } else {
+                (true, discover_paired_candidates())
+            }
+        })
+        .await
+        .unwrap_or((false, Vec::new()));
+
+        if !powered {
+            return TransportProbe::Unavailable(DisconnectedReason::BluetoothOff);
+        }
         if candidates.is_empty() {
             return TransportProbe::Unavailable(DisconnectedReason::NotPaired);
         }
@@ -810,20 +900,56 @@ impl BluetoothTransport for WindowsTransport {
                 .await
                 .map_err(|_| DisconnectedReason::Waiting)??;
 
+        let Ok(sock_event) = (unsafe { WSACreateEvent() }) else {
+            unsafe {
+                let _ = shutdown(sock, SD_BOTH);
+                let _ = closesocket(sock);
+            }
+            return Err(DisconnectedReason::Waiting);
+        };
+        let Ok(stop_event) = (unsafe { WSACreateEvent() }) else {
+            unsafe {
+                let _ = WSACloseEvent(sock_event);
+                let _ = shutdown(sock, SD_BOTH);
+                let _ = closesocket(sock);
+            }
+            return Err(DisconnectedReason::Waiting);
+        };
+        if unsafe { WSAEventSelect(sock, Some(sock_event), (FD_READ | FD_CLOSE) as i32) }
+            == SOCKET_ERROR
+        {
+            unsafe {
+                let _ = WSACloseEvent(sock_event);
+                let _ = WSACloseEvent(stop_event);
+                let _ = shutdown(sock, SD_BOTH);
+                let _ = closesocket(sock);
+            }
+            return Err(DisconnectedReason::Waiting);
+        }
+
         let (tx, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(WindowsSocketInner {
             sock: AtomicUsize::new(sock.0),
             stop_flag: AtomicBool::new(false),
+            stop_event: AtomicIsize::new(stop_event.0),
             write_lock: Mutex::new(()),
             reader_join: Mutex::new(None),
         });
 
+        let sock_event_raw = sock_event.0;
+        let stop_event_raw = stop_event.0;
         let reader_inner = inner.clone();
         let join_handle = std::thread::Builder::new()
             .name("debuds-win-bt-reader".into())
             .spawn(move || {
+                let sock_ev = WSAEVENT(sock_event_raw);
+                let events = [
+                    HANDLE(sock_event_raw as *mut c_void),
+                    HANDLE(stop_event_raw as *mut c_void),
+                ];
                 let mut buf = [0u8; 1024];
-                loop {
+
+                'outer: loop {
                     if reader_inner.stop_flag.load(Ordering::Acquire) {
                         break;
                     }
@@ -833,38 +959,51 @@ impl BluetoothTransport for WindowsTransport {
                     }
                     let sock = SOCKET(raw);
 
-                    let mut read_fds = FD_SET {
-                        fd_count: 1,
-                        fd_array: [INVALID_SOCKET; 64],
-                    };
-                    read_fds.fd_array[0] = sock;
-                    let timeout = TIMEVAL {
-                        tv_sec: 0,
-                        tv_usec: READER_POLL_SLICE_US,
-                    };
-
-                    let ready =
-                        unsafe { select(0, Some(&mut read_fds), None, None, Some(&timeout)) };
-                    if ready == SOCKET_ERROR {
-                        break;
-                    }
-                    if ready == 0 {
-                        continue;
-                    }
-                    if reader_inner.stop_flag.load(Ordering::Acquire) {
+                    let wait =
+                        unsafe { WSAWaitForMultipleEvents(&events, false, WSA_INFINITE, false) };
+                    if wait != WAIT_OBJECT_0 || reader_inner.stop_flag.load(Ordering::Acquire) {
                         break;
                     }
 
-                    let n = unsafe { recv(sock, &mut buf, SEND_RECV_FLAGS(0)) };
-                    if n > 0 {
-                        let _ = tx.send(StreamEvent::Bytes(buf[..n as usize].to_vec()));
-                    } else {
+                    let mut net_events = WSANETWORKEVENTS::default();
+                    if unsafe { WSAEnumNetworkEvents(sock, sock_ev, &mut net_events) }
+                        == SOCKET_ERROR
+                    {
+                        break;
+                    }
+
+                    if (net_events.lNetworkEvents & (FD_READ as i32)) != 0 {
+                        loop {
+                            let n = unsafe { recv(sock, &mut buf, SEND_RECV_FLAGS(0)) };
+                            if n > 0 {
+                                let _ = tx.send(StreamEvent::Bytes(buf[..n as usize].to_vec()));
+                            } else if n == 0 {
+                                break 'outer;
+                            } else if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+                                break;
+                            } else {
+                                break 'outer;
+                            }
+                        }
+                    }
+
+                    if (net_events.lNetworkEvents & (FD_CLOSE as i32)) != 0 {
                         break;
                     }
                 }
+
+                unsafe {
+                    let _ = WSACloseEvent(sock_ev);
+                }
                 let _ = tx.send(StreamEvent::Disconnected);
             })
-            .map_err(|_| DisconnectedReason::Waiting)?;
+            .map_err(|_| {
+                unsafe {
+                    let _ = WSACloseEvent(sock_event);
+                }
+                inner.close_blocking();
+                DisconnectedReason::Waiting
+            })?;
 
         if let Ok(mut slot) = inner.reader_join.lock() {
             *slot = Some(join_handle);

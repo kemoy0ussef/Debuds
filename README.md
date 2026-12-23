@@ -26,7 +26,7 @@ Debuds/
 - **Pure Kotlin & Jetpack Compose** with Material 3 and Material You Dynamic Color (plus monochrome fallback).
 - **Quick Settings Tile** for one-tap Low-Latency toggling and live battery glance.
 - **4 responsive home-screen widgets** covering compact and wide layouts.
-- **Direct-Boot-safe background Bluetooth engine** using paired Classic RFCOMM sockets with automatic reconnection and stale case-battery recall.
+- **User-unlocked background Bluetooth engine (guards against Direct-Boot locked storage)** using paired Classic RFCOMM sockets with automatic reconnection and stale case-battery recall.
 - **Minimal permission footprint**: zero `INTERNET`, `BLUETOOTH_SCAN`, or Location permissions.
 
 ### Desktop — Windows & Linux (`desktop/`)
@@ -34,6 +34,8 @@ Debuds/
   - `debuds-daemon`: headless single-threaded Tokio runtime using raw Win32/Winsock Bluetooth or Linux `AF_BLUETOOTH` / `zbus` (BlueZ + StatusNotifierItem / XDG Portal) and a native System Tray icon.
   - `debuds-ui`: on-demand pure-`std` process (no async runtime, no WebView, no GPU context — **0 MB VRAM**) powered by `tiny-skia` + `ab_glyph` CPU rendering over raw Win32, X11, and Wayland shells.
 - **Cross-platform NDJSON IPC** over Windows Named Pipes and Unix Domain Sockets, keeping the daemon alive in the tray when the UI window closes.
+- **Opt-in "Start at login" toggle** (OFF by default) in the Main window, cleanly managing `HKCU\...\Run\Debuds` on Windows and `~/.config/autostart/debuds.desktop` on Linux.
+- **Lightweight std-only diagnostics**: fatal errors are appended to `<app_data_dir>/debuds.log` (auto-rolled at 256 KiB); set `DEBUDS_LOG=1` to include debug diagnostics.
 
 ## Measured Footprint (Release)
 
@@ -41,9 +43,9 @@ Measured on Windows x64 against release builds (`cargo build --release --workspa
 
 | Metric | Measured Value |
 | --- | --- |
-| Android Release APK (`app-release-unsigned.apk`) | **1.35 MB** (1,414,694 bytes) |
-| Windows Daemon Binary (`debuds-daemon.exe`) | **0.69 MB** (726,528 bytes) |
-| Windows UI Binary (`debuds-ui.exe`) | **0.77 MB** (804,352 bytes) |
+| Android Release APK (`app-release-unsigned.apk`) | **1.35 MB** (1,414,642 bytes) |
+| Windows Daemon Binary (`debuds-daemon.exe`) | **0.76 MB** (794,112 bytes) |
+| Windows UI Binary (`debuds-ui.exe`) | **0.78 MB** (819,200 bytes) |
 | Daemon Idle RAM (Windows, 2s settle) | **1.75 MB** Private / **8.18 MB** Working Set |
 | UI Open RAM (Windows, 1s settle) | **3.59 MB** Private / **11.81 MB** Working Set |
 | UI Cold Start to Window (`HWND` ready) | **199 ms** |
@@ -58,8 +60,8 @@ cd desktop
 
 # Format check, unit + protocol vector tests, and strict lints
 cargo fmt --all --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Optimized release binaries (desktop/target/release/)
 cargo build --release --workspace

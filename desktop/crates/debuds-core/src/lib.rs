@@ -1,7 +1,11 @@
 pub mod formatting;
+pub mod icon;
 pub mod ipc;
+pub mod logging;
+#[cfg(feature = "runtime")]
 pub mod manager;
 pub mod model;
 pub mod protocol;
 pub mod storage;
+#[cfg(feature = "runtime")]
 pub mod transport;

@@ -104,6 +104,14 @@ class LowLatencyTileService : TileService() {
         super.onStopListening()
     }
 
+    override fun onDestroy() {
+        isListening = false
+        tileScope?.cancel()
+        tileScope = null
+        toggleScope.cancel()
+        super.onDestroy()
+    }
+
     override fun onClick() {
         super.onClick()
         val container = DebudsApplication.container(applicationContext)

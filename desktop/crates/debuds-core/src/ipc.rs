@@ -37,6 +37,9 @@ pub enum ClientRequest {
     SetAutoLowLatency {
         enabled: bool,
     },
+    SetLaunchAtLogin {
+        enabled: bool,
+    },
     SetTheme {
         mode: ThemeMode,
     },
@@ -119,7 +122,18 @@ pub fn unix_socket_path() -> PathBuf {
     {
         return PathBuf::from(dir).join("debuds-daemon-v1.sock");
     }
-    PathBuf::from("/tmp/debuds-daemon-v1.sock")
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        let uid = unsafe { geteuid() };
+        PathBuf::from(format!("/tmp/debuds-daemon-v1-{uid}.sock"))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("/tmp/debuds-daemon-v1.sock")
+    }
 }
 
 pub fn default_ipc_endpoint() -> String {
@@ -151,6 +165,7 @@ mod tests {
             },
             ClientRequest::SetLowLatency { enabled: true },
             ClientRequest::SetAutoLowLatency { enabled: false },
+            ClientRequest::SetLaunchAtLogin { enabled: true },
             ClientRequest::SetTheme {
                 mode: ThemeMode::Dark,
             },
@@ -196,6 +211,7 @@ mod tests {
             ServerMessage::State(AppStateSnapshot {
                 device,
                 auto_low_latency: true,
+                launch_at_login: true,
                 theme: ThemeMode::Light,
                 system_dark: true,
             }),
@@ -239,9 +255,10 @@ mod tests {
     fn endpoint_helpers_return_expected_formats() {
         assert_eq!(windows_pipe_name(), r"\\.\pipe\debuds-daemon-v1");
         let sock = unix_socket_path();
-        assert_eq!(
-            sock.file_name().and_then(|n| n.to_str()),
-            Some("debuds-daemon-v1.sock")
+        let file_name = sock.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            file_name.starts_with("debuds-daemon-v1") && file_name.ends_with(".sock"),
+            "unexpected unix socket filename: {file_name}"
         );
         assert!(!default_ipc_endpoint().is_empty());
     }

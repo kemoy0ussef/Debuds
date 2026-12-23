@@ -4,12 +4,14 @@ use std::ptr;
 use std::sync::Arc;
 
 use debuds_core::formatting::compute_popup_position;
+use debuds_core::icon::{TRAY_ICON_SIZE, render_earbud_icon_rgba, rgba_to_bgra_premultiplied};
+use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    EndPaint, GetDC, HBITMAP, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    EndPaint, GetDC, HBITMAP, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject, SetDIBitsToDevice,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -49,6 +51,71 @@ const TIMER_RELATIVE_TIME: usize = 1;
 const TIMER_PULSE: usize = 2;
 const TIMER_ERROR_HINT: usize = 3;
 
+struct LayeredSurface {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits_ptr: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl LayeredSurface {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let _ = ReleaseDC(None, screen_dc);
+            if mem_dc.0.is_null() {
+                return None;
+            }
+            let mut bits_ptr: *mut c_void = ptr::null_mut();
+            let Ok(hbmp) =
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            if bits_ptr.is_null() {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let old_obj = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+            Some(Self {
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits_ptr: bits_ptr as *mut u8,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 struct WindowState {
     ctrl: UiController,
     scale: f32,
@@ -56,6 +123,8 @@ struct WindowState {
     timer_rel_active: bool,
     timer_pulse_active: bool,
     timer_err_active: bool,
+    pixmap: Option<Pixmap>,
+    layered_surface: Option<LayeredSurface>,
 }
 
 impl WindowState {
@@ -244,6 +313,8 @@ pub fn run(ctrl: UiController) {
         timer_rel_active: false,
         timer_pulse_active: false,
         timer_err_active: false,
+        pixmap: None,
+        layered_surface: None,
     });
     state.sync_timers(hwnd);
 
@@ -471,6 +542,7 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             if new_dpi > 0 {
                 state.scale = (new_dpi as f32 / 96.0).max(0.5);
+                state.ctrl.fonts.clear_glyphs();
                 let (pw, ph) = state.physical_client_size();
                 if state.ctrl.layout.is_popup {
                     reposition_popup(hwnd, state);
@@ -491,14 +563,20 @@ unsafe extern "system" fn wnd_proc(
                             WINDOW_EX_STYLE(0),
                             new_dpi,
                         );
+                        let (x, y, flags) = if lparam.0 != 0 {
+                            let suggested = *(lparam.0 as *const RECT);
+                            (suggested.left, suggested.top, SWP_NOZORDER | SWP_NOACTIVATE)
+                        } else {
+                            (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+                        };
                         let _ = SetWindowPos(
                             hwnd,
                             None,
-                            0,
-                            0,
+                            x,
+                            y,
                             rect.right - rect.left,
                             rect.bottom - rect.top,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            flags,
                         );
                     }
                 }
@@ -588,15 +666,32 @@ fn append_quit_menu_item(hwnd: HWND) {
     }
 }
 
+fn ensure_rendered_frame(state: &mut WindowState, pw: i32, ph: i32) -> bool {
+    let w = pw.max(1) as u32;
+    let h = ph.max(1) as u32;
+    let needs_alloc = match &state.pixmap {
+        Some(pm) => pm.width() != w || pm.height() != h,
+        None => true,
+    };
+    if needs_alloc {
+        state.pixmap = Pixmap::new(w, h);
+    }
+    let Some(pm) = state.pixmap.as_mut() else {
+        return false;
+    };
+    state.ctrl.render_into_pixmap(pm, state.scale);
+    rgba_premul_to_bgra_premul_in_place(pm.data_mut());
+    true
+}
+
 fn paint_main_window(hwnd: HWND, state: &mut WindowState) {
     let (pw, ph) = state.physical_client_size();
-    let Some(mut pixmap) = state
-        .ctrl
-        .render_to_pixmap(pw as u32, ph as u32, state.scale)
-    else {
+    if !ensure_rendered_frame(state, pw, ph) {
+        return;
+    }
+    let Some(pixmap) = state.pixmap.as_ref() else {
         return;
     };
-    rgba_premul_to_bgra_premul_in_place(pixmap.data_mut());
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -636,61 +731,44 @@ fn paint_main_window(hwnd: HWND, state: &mut WindowState) {
 
 fn present_layered_popup(hwnd: HWND, state: &mut WindowState) {
     let (pw, ph) = state.physical_client_size();
-    let Some(mut pixmap) = state
-        .ctrl
-        .render_to_pixmap(pw as u32, ph as u32, state.scale)
+    if !ensure_rendered_frame(state, pw, ph) {
+        return;
+    }
+    let needs_surface = match &state.layered_surface {
+        Some(surf) => surf.width != pw || surf.height != ph,
+        None => true,
+    };
+    if needs_surface {
+        state.layered_surface = LayeredSurface::new(pw, ph);
+    }
+    let (Some(pixmap), Some(surface)) = (state.pixmap.as_ref(), state.layered_surface.as_ref())
     else {
         return;
     };
-    rgba_premul_to_bgra_premul_in_place(pixmap.data_mut());
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: pw,
-            biHeight: -ph,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
 
     unsafe {
+        let bytes = pixmap.data();
+        ptr::copy_nonoverlapping(bytes.as_ptr(), surface.bits_ptr, bytes.len());
         let screen_dc = GetDC(None);
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let hbmp_res = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
-        if let Ok(hbmp) = hbmp_res
-            && !bits_ptr.is_null()
-        {
-            let bytes = pixmap.data();
-            ptr::copy_nonoverlapping(bytes.as_ptr(), bits_ptr as *mut u8, bytes.len());
-            let old = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
-            let size = SIZE { cx: pw, cy: ph };
-            let src_pt = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                Some(screen_dc),
-                None,
-                Some(&size),
-                Some(mem_dc),
-                Some(&src_pt),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        }
-        let _ = DeleteDC(mem_dc);
+        let size = SIZE { cx: pw, cy: ph };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            None,
+            Some(&size),
+            Some(surface.mem_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
         let _ = ReleaseDC(None, screen_dc);
     }
 }
@@ -793,32 +871,10 @@ fn monitor_work_area_for_hwnd(hwnd: HWND) -> RECT {
 
 /// Renders a crisp 32x32 SDF earbud icon as a Win32 HICON.
 fn create_earbud_icon() -> HICON {
-    const SIZE: usize = 32;
-    let mut bgra = vec![0u8; SIZE * SIZE * 4];
-    for py in 0..SIZE {
-        for px in 0..SIZE {
-            let mut hits = 0u32;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let nx = (px as f32 + (sx as f32 + 0.5) / 4.0) / SIZE as f32;
-                    let ny = (py as f32 + (sy as f32 + 0.5) / 4.0) / SIZE as f32;
-                    if is_inside_earbud_pair(nx, ny) {
-                        hits += 1;
-                    }
-                }
-            }
-            if hits > 0 {
-                let alpha = ((hits * 255 + 8) / 16).min(255) as u8;
-                let a = alpha as u32;
-                let idx = (py * SIZE + px) * 4;
-                // Blue accent badge ink (#3B82F6 -> premultiplied BGRA)
-                bgra[idx] = ((246 * a + 127) / 255) as u8;
-                bgra[idx + 1] = ((130 * a + 127) / 255) as u8;
-                bgra[idx + 2] = ((59 * a + 127) / 255) as u8;
-                bgra[idx + 3] = alpha;
-            }
-        }
-    }
+    const SIZE: usize = TRAY_ICON_SIZE;
+    // Blue accent badge ink (#3B82F6 -> premultiplied BGRA)
+    let rgba = render_earbud_icon_rgba([59, 130, 246]);
+    let bgra = rgba_to_bgra_premultiplied(&rgba);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -862,34 +918,4 @@ fn create_earbud_icon() -> HICON {
         let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
         icon
     }
-}
-
-fn is_inside_earbud_pair(nx: f32, ny: f32) -> bool {
-    let lx = nx - 0.30;
-    let ly = ny - 0.36;
-    let left_head = (lx * lx) / (0.145 * 0.145) + (ly * ly) / (0.165 * 0.165) <= 1.0;
-    let left_stem = sd_capsule(nx, ny, 0.34, 0.44, 0.37, 0.78) <= 0.052;
-
-    let rx = nx - 0.70;
-    let ry = ny - 0.36;
-    let right_head = (rx * rx) / (0.145 * 0.145) + (ry * ry) / (0.165 * 0.165) <= 1.0;
-    let right_stem = sd_capsule(nx, ny, 0.66, 0.44, 0.63, 0.78) <= 0.052;
-
-    left_head || left_stem || right_head || right_stem
-}
-
-fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
-    let denom = bax * bax + bay * bay;
-    let h = if denom > 1e-6 {
-        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
 }

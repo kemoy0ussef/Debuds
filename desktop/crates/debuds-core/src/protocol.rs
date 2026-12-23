@@ -55,16 +55,22 @@ pub enum HandshakeFrame {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
+    read_offset: usize,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
         Self {
             buffer: Vec::with_capacity(512),
+            read_offset: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
+        if self.read_offset > 0 {
+            self.compact();
+        }
+
         if self.buffer.len().saturating_add(chunk.len()) > MAX_BUFFER_LEN {
             if chunk.len() >= MAX_BUFFER_LEN {
                 self.buffer.clear();
@@ -76,7 +82,8 @@ impl FrameDecoder {
                 let keep = tail_keep.min(max_keep);
                 let drop_len = self.buffer.len().saturating_sub(keep);
                 if drop_len > 0 {
-                    self.buffer.drain(..drop_len);
+                    self.buffer.copy_within(drop_len.., 0);
+                    self.buffer.truncate(keep);
                 }
                 self.buffer.extend_from_slice(chunk);
             }
@@ -89,50 +96,63 @@ impl FrameDecoder {
         let mut frames = Vec::new();
 
         loop {
-            let Some(preamble_idx) = find_preamble(&self.buffer) else {
+            let unread = &self.buffer[self.read_offset..];
+            let Some(preamble_idx) = find_preamble(unread) else {
                 // Keep up to 2 trailing bytes in case `FE` or `FE DC` spans reads.
-                let tail_keep = trailing_preamble_prefix_len(&self.buffer);
-                let discard_len = self.buffer.len().saturating_sub(tail_keep);
-                if discard_len > 0 {
-                    self.buffer.drain(..discard_len);
-                }
+                let tail_keep = trailing_preamble_prefix_len(unread);
+                self.read_offset = self.buffer.len().saturating_sub(tail_keep);
                 break;
             };
 
             if preamble_idx > 0 {
-                self.buffer.drain(..preamble_idx);
+                self.read_offset += preamble_idx;
             }
 
-            if self.buffer.len() < HEADER_LEN {
+            let unread = &self.buffer[self.read_offset..];
+            if unread.len() < HEADER_LEN {
                 break;
             }
 
-            let payload_len = u16::from_be_bytes([self.buffer[5], self.buffer[6]]) as usize;
+            let payload_len = u16::from_be_bytes([unread[5], unread[6]]) as usize;
             if payload_len > MAX_PAYLOAD_LEN {
-                self.buffer.drain(..1);
+                self.read_offset += 1;
                 continue;
             }
 
             let total_len = HEADER_LEN + payload_len + 1;
-            if self.buffer.len() < total_len {
+            if unread.len() < total_len {
                 break;
             }
 
-            if self.buffer[HEADER_LEN + payload_len] != TRAILER {
-                self.buffer.drain(..1);
+            if unread[HEADER_LEN + payload_len] != TRAILER {
+                self.read_offset += 1;
                 continue;
             }
 
             let frame = Frame {
-                direction: self.buffer[3],
-                subsystem: self.buffer[4],
-                payload: self.buffer[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
+                direction: unread[3],
+                subsystem: unread[4],
+                payload: unread[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
             };
-            self.buffer.drain(..total_len);
+            self.read_offset += total_len;
             frames.push(frame);
         }
 
+        self.compact();
         frames
+    }
+
+    fn compact(&mut self) {
+        if self.read_offset == 0 {
+            return;
+        }
+        if self.read_offset >= self.buffer.len() {
+            self.buffer.clear();
+        } else {
+            self.buffer.copy_within(self.read_offset.., 0);
+            self.buffer.truncate(self.buffer.len() - self.read_offset);
+        }
+        self.read_offset = 0;
     }
 }
 

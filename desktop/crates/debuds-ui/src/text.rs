@@ -20,21 +20,30 @@ struct CachedGlyph {
     alpha: Vec<u8>,
 }
 
+const MAX_CACHED_GLYPHS: usize = 512;
+
 pub struct FontCache {
     regular: Option<FontVec>,
     bold: Option<FontVec>,
     glyphs: HashMap<GlyphKey, CachedGlyph>,
+    digit_advances: HashMap<(bool, u16), f32>,
 }
 
 impl FontCache {
     pub fn load_system() -> Self {
-        let regular = load_first_font(regular_font_candidates());
-        let bold = load_first_font(bold_font_candidates());
+        let regular = load_system_font(false);
+        let bold = load_system_font(true);
         Self {
             regular,
             bold,
             glyphs: HashMap::with_capacity(256),
+            digit_advances: HashMap::with_capacity(16),
         }
+    }
+
+    pub fn clear_glyphs(&mut self) {
+        self.glyphs.clear();
+        self.digit_advances.clear();
     }
 
     pub fn measure_text(&mut self, text: &str, px: f32, bold: bool) -> f32 {
@@ -205,13 +214,19 @@ impl FontCache {
     }
 
     fn max_digit_advance(&mut self, px: f32, bold: bool) -> f32 {
+        let px_clamped = px.clamp(6.0, 200.0);
+        let key = (bold, (px_clamped * 10.0).round() as u16);
+        if let Some(&adv) = self.digit_advances.get(&key) {
+            return adv;
+        }
         let mut max_adv = 0.0f32;
         for ch in '0'..='9' {
-            let adv = self.get_or_rasterize(ch, px, bold).advance;
+            let adv = self.get_or_rasterize(ch, px_clamped, bold).advance;
             if adv > max_adv {
                 max_adv = adv;
             }
         }
+        self.digit_advances.insert(key, max_adv);
         max_adv
     }
 
@@ -223,6 +238,9 @@ impl FontCache {
             ch,
         };
         if !self.glyphs.contains_key(&key) {
+            if self.glyphs.len() >= MAX_CACHED_GLYPHS {
+                self.glyphs.clear();
+            }
             let glyph = self.rasterize_glyph(ch, px_clamped, bold);
             self.glyphs.insert(key, glyph);
         }
@@ -277,6 +295,12 @@ impl FontCache {
     }
 }
 
+#[inline]
+fn mul_div_255(a: u32, b: u32) -> u32 {
+    let t = a * b + 128;
+    (t + (t >> 8)) >> 8
+}
+
 fn blit_glyph(
     pixmap: &mut PixmapMut<'_>,
     gx: i32,
@@ -312,23 +336,61 @@ fn blit_glyph(
             if cov == 0 {
                 continue;
             }
-            let eff_a = (cov * src_a + 127) / 255;
+            let eff_a = mul_div_255(cov, src_a);
             if eff_a == 0 {
                 continue;
             }
             let idx = ((dy as usize) * (pw as usize) + (dx as usize)) * 4;
             let inv_a = 255 - eff_a;
 
-            let pr = (src_r * eff_a + 127) / 255;
-            let pg = (src_g * eff_a + 127) / 255;
-            let pb = (src_b * eff_a + 127) / 255;
+            let pr = mul_div_255(src_r, eff_a);
+            let pg = mul_div_255(src_g, eff_a);
+            let pb = mul_div_255(src_b, eff_a);
 
-            data[idx] = (pr + (u32::from(data[idx]) * inv_a + 127) / 255).min(255) as u8;
-            data[idx + 1] = (pg + (u32::from(data[idx + 1]) * inv_a + 127) / 255).min(255) as u8;
-            data[idx + 2] = (pb + (u32::from(data[idx + 2]) * inv_a + 127) / 255).min(255) as u8;
-            data[idx + 3] = (eff_a + (u32::from(data[idx + 3]) * inv_a + 127) / 255).min(255) as u8;
+            data[idx] = (pr + mul_div_255(u32::from(data[idx]), inv_a)).min(255) as u8;
+            data[idx + 1] = (pg + mul_div_255(u32::from(data[idx + 1]), inv_a)).min(255) as u8;
+            data[idx + 2] = (pb + mul_div_255(u32::from(data[idx + 2]), inv_a)).min(255) as u8;
+            data[idx + 3] = (eff_a + mul_div_255(u32::from(data[idx + 3]), inv_a)).min(255) as u8;
         }
     }
+}
+
+fn load_system_font(bold: bool) -> Option<FontVec> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let query = if bold {
+            "sans-serif:weight=semibold"
+        } else {
+            "sans-serif"
+        };
+        if let Some(font) = load_font_via_fc_match(query) {
+            return Some(font);
+        }
+    }
+    let candidates = if bold {
+        bold_font_candidates()
+    } else {
+        regular_font_candidates()
+    };
+    load_first_font(candidates)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load_font_via_fc_match(pattern: &str) -> Option<FontVec> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(output.stdout).ok()?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(trimmed).ok()?;
+    FontVec::try_from_vec(bytes).ok()
 }
 
 fn load_first_font(candidates: &[&str]) -> Option<FontVec> {
@@ -357,8 +419,15 @@ fn regular_font_candidates() -> &'static [&'static str] {
             "/usr/share/fonts/inter/Inter-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/gnu-free/FreeSans.ttf",
+            "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
         ]
     }
 }
@@ -379,9 +448,73 @@ fn bold_font_candidates() -> &'static [&'static str] {
             "/usr/share/fonts/inter/Inter-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/gnu-free/FreeSansBold.ttf",
+            "/run/current-system/sw/share/X11/fonts/DejaVuSans-Bold.ttf",
         ]
+    }
+}
+
+const MISSING_GLYPH_ROWS: [u8; 7] = [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F];
+
+fn fallback_bitmap_rows(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+        '-' | '\u{2014}' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '\u{00B7}' => [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '\u{2026}' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
+        _ => MISSING_GLYPH_ROWS,
     }
 }
 
@@ -403,23 +536,7 @@ fn rasterize_fallback_bitmap(ch: char, px: f32) -> CachedGlyph {
         };
     }
 
-    let rows: [u8; 7] = match ch {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        '-' | '\u{2014}' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '.' | '\u{00B7}' => [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
-        '\u{2026}' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
-        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
-    };
+    let rows = fallback_bitmap_rows(ch);
 
     let mut alpha = vec![0u8; w * h];
     for (r_idx, &bits) in rows.iter().enumerate() {
@@ -443,5 +560,30 @@ fn rasterize_fallback_bitmap(ch: char, px: f32) -> CachedGlyph {
         top: -(h as i32),
         advance,
         alpha,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_bitmap_covers_all_ascii_letters_and_digits() {
+        for ch in ('A'..='Z').chain('a'..='z').chain('0'..='9') {
+            assert_ne!(
+                fallback_bitmap_rows(ch),
+                MISSING_GLYPH_ROWS,
+                "character '{ch}' fell back to missing-glyph box"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_mul_div_255_is_exact_for_all_byte_pairs() {
+        for a in 0..=255u32 {
+            for b in 0..=255u32 {
+                assert_eq!(mul_div_255(a, b), (a * b + 127) / 255);
+            }
+        }
     }
 }

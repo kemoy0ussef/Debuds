@@ -106,6 +106,7 @@ impl IpcClient {
         let state = initial_state.unwrap_or_else(|| AppStateSnapshot {
             device: DeviceSnapshot::initial(None),
             auto_low_latency: false,
+            launch_at_login: false,
             theme: ThemeMode::System,
             system_dark: false,
         });
@@ -138,6 +139,10 @@ impl IpcClient {
         self.send_request(ClientRequest::SetAutoLowLatency { enabled })
     }
 
+    pub fn set_launch_at_login(&self, enabled: bool) -> u64 {
+        self.send_request(ClientRequest::SetLaunchAtLogin { enabled })
+    }
+
     pub fn set_theme(&self, mode: ThemeMode) -> u64 {
         self.send_request(ClientRequest::SetTheme { mode })
     }
@@ -156,13 +161,16 @@ impl IpcClient {
             return;
         }
         if let Ok(mut guard) = self.writer.lock() {
-            guard.close();
+            guard.cancel_io();
         }
         if let Ok(mut guard) = self.reader_join.lock()
             && let Some(handle) = guard.take()
             && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.close();
         }
     }
 
@@ -300,7 +308,7 @@ fn run_reader_loop(
 #[cfg(target_os = "windows")]
 mod platform_ipc {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError,
@@ -311,21 +319,33 @@ mod platform_ipc {
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::WaitNamedPipeW;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
     use windows::core::PCWSTR;
 
     pub struct SharedPipeHandle {
         raw: AtomicIsize,
+        closing: AtomicBool,
+        cancel_event: HANDLE,
     }
 
+    unsafe impl Send for SharedPipeHandle {}
+    unsafe impl Sync for SharedPipeHandle {}
+
     impl SharedPipeHandle {
-        fn new(handle: HANDLE) -> Arc<Self> {
+        fn new(handle: HANDLE, cancel_event: HANDLE) -> Arc<Self> {
             Arc::new(Self {
                 raw: AtomicIsize::new(handle.0 as isize),
+                closing: AtomicBool::new(false),
+                cancel_event,
             })
         }
 
         fn load(&self) -> Option<HANDLE> {
+            if self.closing.load(Ordering::Acquire) {
+                return None;
+            }
             let v = self.raw.load(Ordering::Acquire);
             if v == 0 || v == INVALID_HANDLE_VALUE.0 as isize {
                 None
@@ -334,15 +354,18 @@ mod platform_ipc {
             }
         }
 
-        fn cancel_and_close(&self) {
-            let v = self
-                .raw
-                .swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::AcqRel);
+        fn cancel_io(&self) {
+            self.closing.store(true, Ordering::Release);
+            if !self.cancel_event.is_invalid() {
+                unsafe {
+                    let _ = SetEvent(self.cancel_event);
+                }
+            }
+            let v = self.raw.load(Ordering::Acquire);
             if v != 0 && v != INVALID_HANDLE_VALUE.0 as isize {
                 let h = HANDLE(v as *mut std::ffi::c_void);
                 unsafe {
                     let _ = CancelIoEx(h, None);
-                    let _ = CloseHandle(h);
                 }
             }
         }
@@ -350,7 +373,21 @@ mod platform_ipc {
 
     impl Drop for SharedPipeHandle {
         fn drop(&mut self) {
-            self.cancel_and_close();
+            self.closing.store(true, Ordering::Release);
+            let v = self
+                .raw
+                .swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::AcqRel);
+            if v != 0 && v != INVALID_HANDLE_VALUE.0 as isize {
+                let h = HANDLE(v as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+            if !self.cancel_event.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.cancel_event);
+                }
+            }
         }
     }
 
@@ -379,8 +416,14 @@ mod platform_ipc {
             if err != ERROR_IO_PENDING {
                 return Err(());
             }
-            let wait = unsafe { WaitForSingleObject(self.event, INFINITE) };
+            let wait_handles = [self.event, self.pipe.cancel_event];
+            let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
             if wait != WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(&ov));
+                    let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
+                }
                 return Err(());
             }
             let mut transferred: u32 = 0;
@@ -400,7 +443,7 @@ mod platform_ipc {
     }
 
     pub struct PlatformWriter {
-        pipe: Arc<SharedPipeHandle>,
+        pipe: Option<Arc<SharedPipeHandle>>,
         event: HANDLE,
     }
 
@@ -408,7 +451,7 @@ mod platform_ipc {
 
     impl PlatformWriter {
         pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
-            let Some(handle) = self.pipe.load() else {
+            let Some(handle) = self.pipe.as_ref().and_then(|p| p.load()) else {
                 return Err(());
             };
             let mut offset = 0;
@@ -436,6 +479,11 @@ mod platform_ipc {
                 }
                 let wait = unsafe { WaitForSingleObject(self.event, 1500) };
                 if wait != WAIT_OBJECT_0 {
+                    let mut transferred: u32 = 0;
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&ov));
+                        let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
+                    }
                     return Err(());
                 }
                 let mut transferred: u32 = 0;
@@ -449,16 +497,22 @@ mod platform_ipc {
             Ok(())
         }
 
+        pub fn cancel_io(&mut self) {
+            if let Some(pipe) = self.pipe.as_ref() {
+                pipe.cancel_io();
+            }
+        }
+
         pub fn close(&mut self) {
-            self.pipe.cancel_and_close();
+            if let Some(pipe) = self.pipe.take() {
+                pipe.cancel_io();
+            }
         }
 
         #[cfg(test)]
         pub fn dummy() -> Self {
             Self {
-                pipe: Arc::new(SharedPipeHandle {
-                    raw: AtomicIsize::new(INVALID_HANDLE_VALUE.0 as isize),
-                }),
+                pipe: None,
                 event: INVALID_HANDLE_VALUE,
             }
         }
@@ -495,7 +549,15 @@ mod platform_ipc {
 
             match handle {
                 Ok(h) => {
-                    let read_event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+                    let read_event = match unsafe { CreateEventW(None, true, false, None) } {
+                        Ok(ev) => ev,
+                        Err(_) => {
+                            unsafe {
+                                let _ = CloseHandle(h);
+                            }
+                            return None;
+                        }
+                    };
                     let write_event = match unsafe { CreateEventW(None, true, false, None) } {
                         Ok(ev) => ev,
                         Err(_) => {
@@ -506,14 +568,25 @@ mod platform_ipc {
                             return None;
                         }
                     };
-                    let shared = SharedPipeHandle::new(h);
+                    let cancel_event = match unsafe { CreateEventW(None, true, false, None) } {
+                        Ok(ev) => ev,
+                        Err(_) => {
+                            unsafe {
+                                let _ = CloseHandle(write_event);
+                                let _ = CloseHandle(read_event);
+                                let _ = CloseHandle(h);
+                            }
+                            return None;
+                        }
+                    };
+                    let shared = SharedPipeHandle::new(h, cancel_event);
                     return Some((
                         PlatformReader {
                             pipe: shared.clone(),
                             event: read_event,
                         },
                         PlatformWriter {
-                            pipe: shared,
+                            pipe: Some(shared),
                             event: write_event,
                         },
                     ));
@@ -557,6 +630,12 @@ mod platform_ipc {
             stream.flush().map_err(|_| ())
         }
 
+        pub fn cancel_io(&mut self) {
+            if let Some(stream) = self.0.as_ref() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+
         pub fn close(&mut self) {
             if let Some(stream) = self.0.take() {
                 let _ = stream.shutdown(Shutdown::Both);
@@ -590,6 +669,7 @@ mod platform_ipc {
         pub fn write_all(&mut self, _data: &[u8]) -> Result<(), ()> {
             Err(())
         }
+        pub fn cancel_io(&mut self) {}
         pub fn close(&mut self) {}
 
         #[cfg(test)]

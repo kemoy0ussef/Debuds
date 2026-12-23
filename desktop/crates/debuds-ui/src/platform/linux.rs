@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use debuds_core::formatting::compute_popup_position;
+use tiny_skia::Pixmap;
 
 use crate::layout::WindowMode;
 use crate::paint::rgba_premul_to_bgra_premul_in_place;
@@ -149,15 +150,15 @@ pub fn run(ctrl: UiController) {
 
 mod x11_shell {
     use super::*;
-    use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{
-        AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, PropMode,
-        WindowClass,
+        AtomEnum, ColormapAlloc, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, GrabMode,
+        ImageFormat, PropMode, Screen, VisualClass, WindowClass,
     };
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+    use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
 
     pub fn run(mut ctrl: UiController) {
         let Ok((conn, screen_num)) = RustConnection::connect(None) else {
@@ -178,7 +179,7 @@ mod x11_shell {
         }));
 
         let screen = &conn.setup().roots[screen_num];
-        let scale = detect_x11_scale();
+        let scale = detect_x11_scale(&conn, screen.root);
         let is_popup = ctrl.layout.is_popup;
 
         let mut phys_w = (ctrl.layout.width * scale).round().max(1.0) as u16;
@@ -209,10 +210,12 @@ mod x11_shell {
         };
 
         let Ok(win_id) = conn.generate_id() else {
+            ctrl.client.clear_wakeup();
             ctrl.client.close();
             return;
         };
         let Ok(gc_id) = conn.generate_id() else {
+            ctrl.client.clear_wakeup();
             ctrl.client.close();
             return;
         };
@@ -226,16 +229,39 @@ mod x11_shell {
             | EventMask::FOCUS_CHANGE
             | EventMask::STRUCTURE_NOTIFY;
 
-        let mut win_aux = CreateWindowAux::new()
-            .background_pixel(screen.black_pixel)
-            .event_mask(event_mask);
-        if is_popup {
-            win_aux = win_aux.override_redirect(1);
-        }
+        let mut created_colormap: Option<u32> = None;
+        let (create_depth, put_depth, visual_id, win_aux) = if is_popup
+            && let Some(argb_visual) = find_argb32_visual(screen)
+            && let Ok(cmap_id) = conn.generate_id()
+            && conn
+                .create_colormap(ColormapAlloc::NONE, cmap_id, screen.root, argb_visual)
+                .is_ok()
+        {
+            created_colormap = Some(cmap_id);
+            (
+                32u8,
+                32u8,
+                argb_visual,
+                CreateWindowAux::new()
+                    .colormap(cmap_id)
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .event_mask(event_mask)
+                    .override_redirect(1),
+            )
+        } else {
+            let mut aux = CreateWindowAux::new()
+                .background_pixel(screen.black_pixel)
+                .event_mask(event_mask);
+            if is_popup {
+                aux = aux.override_redirect(1);
+            }
+            (COPY_DEPTH_FROM_PARENT, screen.root_depth, 0u32, aux)
+        };
 
         if conn
             .create_window(
-                COPY_DEPTH_FROM_PARENT,
+                create_depth,
                 win_id,
                 screen.root,
                 win_x as i16,
@@ -244,11 +270,15 @@ mod x11_shell {
                 phys_h,
                 0,
                 WindowClass::INPUT_OUTPUT,
-                0,
+                visual_id,
                 &win_aux,
             )
             .is_err()
         {
+            if let Some(cmap) = created_colormap {
+                let _ = conn.free_colormap(cmap);
+            }
+            ctrl.client.clear_wakeup();
             ctrl.client.close();
             return;
         }
@@ -287,9 +317,24 @@ mod x11_shell {
         }
 
         let _ = conn.map_window(win_id);
+        if is_popup {
+            let _ = conn.grab_pointer(
+                true,
+                win_id,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                NONE,
+                NONE,
+                CURRENT_TIME,
+            );
+            let _ =
+                conn.grab_keyboard(true, win_id, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+        }
         let _ = conn.flush();
 
         let mut timers = TimerTracker::new();
+        let mut pixmap: Option<Pixmap> = None;
         let x11_fd = conn.stream().as_raw_fd();
 
         loop {
@@ -340,9 +385,18 @@ mod x11_shell {
 
             if ctrl.dirty {
                 ctrl.dirty = false;
-                if let Some(mut pixmap) = ctrl.render_to_pixmap(phys_w as u32, phys_h as u32, scale)
-                {
-                    rgba_premul_to_bgra_premul_in_place(pixmap.data_mut());
+                let pw = (phys_w as u32).max(1);
+                let ph = (phys_h as u32).max(1);
+                let needs_alloc = match &pixmap {
+                    Some(pm) => pm.width() != pw || pm.height() != ph,
+                    None => true,
+                };
+                if needs_alloc {
+                    pixmap = Pixmap::new(pw, ph);
+                }
+                if let Some(pm) = pixmap.as_mut() {
+                    ctrl.render_into_pixmap(pm, scale);
+                    rgba_premul_to_bgra_premul_in_place(pm.data_mut());
                     let _ = conn.put_image(
                         ImageFormat::Z_PIXMAP,
                         win_id,
@@ -352,8 +406,8 @@ mod x11_shell {
                         0,
                         0,
                         0,
-                        screen.root_depth,
-                        pixmap.data(),
+                        put_depth,
+                        pm.data(),
                     );
                     let _ = conn.flush();
                 }
@@ -391,8 +445,16 @@ mod x11_shell {
                     Event::LeaveNotify(_) => {
                         ctrl.on_mouse_leave();
                     }
-                    Event::ButtonPress(b) if b.detail == 1 => {
-                        ctrl.on_mouse_down(b.event_x as f32 / scale, b.event_y as f32 / scale);
+                    Event::ButtonPress(b) => {
+                        let outside = b.event_x < 0
+                            || b.event_y < 0
+                            || b.event_x >= phys_w as i16
+                            || b.event_y >= phys_h as i16;
+                        if is_popup && outside {
+                            ctrl.should_exit = true;
+                        } else if b.detail == 1 {
+                            ctrl.on_mouse_down(b.event_x as f32 / scale, b.event_y as f32 / scale);
+                        }
                     }
                     Event::ButtonRelease(b) if b.detail == 1 => {
                         ctrl.on_mouse_up(b.event_x as f32 / scale, b.event_y as f32 / scale);
@@ -421,9 +483,30 @@ mod x11_shell {
             }
         }
 
+        if is_popup {
+            let _ = conn.ungrab_pointer(CURRENT_TIME);
+            let _ = conn.ungrab_keyboard(CURRENT_TIME);
+        }
         let _ = conn.destroy_window(win_id);
+        if let Some(cmap) = created_colormap {
+            let _ = conn.free_colormap(cmap);
+        }
         let _ = conn.flush();
+        ctrl.client.clear_wakeup();
         ctrl.client.close();
+    }
+
+    fn find_argb32_visual(screen: &Screen) -> Option<u32> {
+        for depth in &screen.allowed_depths {
+            if depth.depth == 32 {
+                for visual in &depth.visuals {
+                    if visual.class == VisualClass::TRUE_COLOR {
+                        return Some(visual.visual_id);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
@@ -434,12 +517,32 @@ mod x11_shell {
             .map(|r| r.atom)
     }
 
-    fn detect_x11_scale() -> f32 {
+    fn detect_x11_scale(conn: &RustConnection, root: u32) -> f32 {
         if let Ok(raw) = std::env::var("GDK_SCALE")
             && let Ok(val) = raw.parse::<f32>()
             && val >= 0.5
         {
-            return val;
+            return val.clamp(0.5, 4.0);
+        }
+        if let Ok(cookie) = conn.get_property(
+            false,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            65_536,
+        ) && let Ok(reply) = cookie.reply()
+            && let Ok(text) = std::str::from_utf8(&reply.value)
+        {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("Xft.dpi:")
+                    && let Ok(dpi) = rest.trim().parse::<f32>()
+                    && dpi >= 48.0
+                {
+                    return (dpi / 96.0).clamp(0.5, 4.0);
+                }
+            }
         }
         1.0
     }
@@ -448,24 +551,97 @@ mod x11_shell {
 mod wayland_shell {
     use super::*;
     use std::fs::File;
-    use std::io::Write;
     use std::os::fd::AsFd;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::xdg::decoration::zv1::client::{
+        zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    };
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1, zwlr_layer_surface_v1,
     };
+
+    struct ShmSlot {
+        pool: wl_shm_pool::WlShmPool,
+        buffer: wl_buffer::WlBuffer,
+        ptr: *mut u8,
+        size: usize,
+        width: u32,
+        height: u32,
+        in_use: Arc<AtomicBool>,
+    }
+
+    impl ShmSlot {
+        fn new(
+            shm: &wl_shm::WlShm,
+            qh: &QueueHandle<WaylandState>,
+            width: u32,
+            height: u32,
+        ) -> Option<Self> {
+            let stride = (width * 4) as i32;
+            let size = (width as usize) * (height as usize) * 4;
+            let file = create_anonymous_file()?;
+            file.set_len(size as u64).ok()?;
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return None;
+            }
+            let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+            let in_use = Arc::new(AtomicBool::new(false));
+            let buffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+                qh,
+                in_use.clone(),
+            );
+            Some(Self {
+                pool,
+                buffer,
+                ptr: ptr as *mut u8,
+                size,
+                width,
+                height,
+                in_use,
+            })
+        }
+    }
+
+    impl Drop for ShmSlot {
+        fn drop(&mut self) {
+            self.buffer.destroy();
+            self.pool.destroy();
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.size);
+            }
+        }
+    }
 
     struct WaylandState {
         compositor: Option<wl_compositor::WlCompositor>,
         shm: Option<wl_shm::WlShm>,
         wm_base: Option<xdg_wm_base::XdgWmBase>,
         layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+        decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+        outputs: Vec<wl_output::WlOutput>,
         seat: Option<wl_seat::WlSeat>,
         pointer: Option<wl_pointer::WlPointer>,
         keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -474,7 +650,8 @@ mod wayland_shell {
         closed: bool,
         pointer_x: f32,
         pointer_y: f32,
-        scale: f32,
+        scale: i32,
+        has_preferred_scale: bool,
         ctrl: UiController,
     }
 
@@ -495,7 +672,7 @@ mod wayland_shell {
             {
                 match interface.as_str() {
                     "wl_compositor" => {
-                        state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                     }
                     "wl_shm" => {
                         state.shm = Some(registry.bind(name, version.min(1), qh, ()));
@@ -505,6 +682,15 @@ mod wayland_shell {
                     }
                     "zwlr_layer_shell_v1" => {
                         state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    "zxdg_decoration_manager_v1" => {
+                        state.decoration_manager =
+                            Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    "wl_output" => {
+                        state
+                            .outputs
+                            .push(registry.bind(name, version.min(4), qh, ()));
                     }
                     "wl_seat" => {
                         state.seat = Some(registry.bind(name, version.min(5), qh, ()));
@@ -527,15 +713,50 @@ mod wayland_shell {
         }
     }
 
-    impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
+    impl Dispatch<wl_output::WlOutput, ()> for WaylandState {
         fn event(
-            _: &mut Self,
-            _: &wl_surface::WlSurface,
-            _: wl_surface::Event,
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
+            if let wl_output::Event::Scale { factor } = event
+                && !state.has_preferred_scale
+                && factor >= 1
+                && factor != state.scale
+            {
+                state.scale = factor;
+                if let Some(ref surface) = state.surface {
+                    surface.set_buffer_scale(factor);
+                }
+                state.ctrl.fonts.clear_glyphs();
+                state.ctrl.dirty = true;
+            }
+        }
+    }
+
+    impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
+        fn event(
+            state: &mut Self,
+            surface: &wl_surface::WlSurface,
+            event: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_surface::Event::PreferredBufferScale { factor } = event
+                && factor >= 1
+            {
+                state.has_preferred_scale = true;
+                if factor != state.scale {
+                    state.scale = factor;
+                    surface.set_buffer_scale(factor);
+                    state.ctrl.fonts.clear_glyphs();
+                    state.ctrl.dirty = true;
+                }
+            }
         }
     }
 
@@ -563,17 +784,17 @@ mod wayland_shell {
         }
     }
 
-    impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandState {
+    impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WaylandState {
         fn event(
             _: &mut Self,
-            buffer: &wl_buffer::WlBuffer,
+            _: &wl_buffer::WlBuffer,
             event: wl_buffer::Event,
-            _: &(),
+            in_use: &Arc<AtomicBool>,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
             if matches!(event, wl_buffer::Event::Release) {
-                buffer.destroy();
+                in_use.store(false, Ordering::Release);
             }
         }
     }
@@ -622,6 +843,30 @@ mod wayland_shell {
             if matches!(event, xdg_toplevel::Event::Close) {
                 state.closed = true;
             }
+        }
+    }
+
+    impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for WaylandState {
+        fn event(
+            _: &mut Self,
+            _: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+            _: zxdg_decoration_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandState {
+        fn event(
+            _: &mut Self,
+            _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            _: zxdg_toplevel_decoration_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
         }
     }
 
@@ -769,19 +1014,13 @@ mod wayland_shell {
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
 
-        let write_fd = pipe.write_fd;
-        ctrl.client.set_wakeup(Arc::new(move || {
-            let b: u8 = 1;
-            unsafe {
-                let _ = libc::write(write_fd, &b as *const u8 as *const libc::c_void, 1);
-            }
-        }));
-
         let mut state = WaylandState {
             compositor: None,
             shm: None,
             wm_base: None,
             layer_shell: None,
+            decoration_manager: None,
+            outputs: Vec::new(),
             seat: None,
             pointer: None,
             keyboard: None,
@@ -790,7 +1029,8 @@ mod wayland_shell {
             closed: false,
             pointer_x: 0.0,
             pointer_y: 0.0,
-            scale: 1.0,
+            scale: 1,
+            has_preferred_scale: false,
             ctrl,
         };
 
@@ -805,12 +1045,16 @@ mod wayland_shell {
         };
 
         let surface = compositor.create_surface(&qh, ());
+        if state.scale > 1 {
+            surface.set_buffer_scale(state.scale);
+        }
         state.surface = Some(surface.clone());
 
         let is_popup = state.ctrl.layout.is_popup;
         let _layer_surface_hold;
         let _xdg_surface_hold;
         let _xdg_toplevel_hold;
+        let _xdg_decoration_hold;
 
         if is_popup && let Some(layer_shell) = state.layer_shell.clone() {
             let ls = layer_shell.get_layer_surface(
@@ -821,18 +1065,18 @@ mod wayland_shell {
                 &qh,
                 (),
             );
-            ls.set_size(
-                state.ctrl.layout.width.round() as u32,
-                state.ctrl.layout.height.round() as u32,
-            );
-            ls.set_anchor(
-                zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Right,
-            );
-            ls.set_margin(10, 10, 10, 10);
+            let popup_w = state.ctrl.layout.width.round() as u32;
+            let popup_h = state.ctrl.layout.height.round() as u32;
+            ls.set_size(popup_w, popup_h);
+            let (anchor, (top, right, bottom, left)) =
+                compute_layer_shell_anchor(state.ctrl.model.mode, popup_w as i32);
+            ls.set_anchor(anchor);
+            ls.set_margin(top, right, bottom, left);
             ls.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
             _layer_surface_hold = Some(ls);
             _xdg_surface_hold = None;
             _xdg_toplevel_hold = None;
+            _xdg_decoration_hold = None;
         } else if let Some(wm_base) = state.wm_base.clone() {
             let xs = wm_base.get_xdg_surface(&surface, &qh, ());
             let tl = xs.get_toplevel(&qh, ());
@@ -842,9 +1086,15 @@ mod wayland_shell {
             let h = state.ctrl.layout.height.round() as i32;
             tl.set_min_size(w, h);
             tl.set_max_size(w, h);
+            let dec = state.decoration_manager.as_ref().map(|dm| {
+                let d = dm.get_toplevel_decoration(&tl, &qh, ());
+                d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                d
+            });
             _layer_surface_hold = None;
             _xdg_surface_hold = Some(xs);
             _xdg_toplevel_hold = Some(tl);
+            _xdg_decoration_hold = dec;
         } else {
             return Err(state.ctrl);
         }
@@ -852,7 +1102,17 @@ mod wayland_shell {
         surface.commit();
         let _ = conn.flush();
 
+        let write_fd = pipe.write_fd;
+        state.ctrl.client.set_wakeup(Arc::new(move || {
+            let b: u8 = 1;
+            unsafe {
+                let _ = libc::write(write_fd, &b as *const u8 as *const libc::c_void, 1);
+            }
+        }));
+
         let mut timers = TimerTracker::new();
+        let mut pixmap: Option<Pixmap> = None;
+        let mut shm_slots: [Option<ShmSlot>; 2] = [None, None];
         let wl_fd = conn.as_fd().as_raw_fd();
 
         loop {
@@ -877,14 +1137,45 @@ mod wayland_shell {
 
             if state.configured && state.ctrl.dirty {
                 state.ctrl.dirty = false;
-                let w = (state.ctrl.layout.width * state.scale).round().max(1.0) as u32;
-                let h = (state.ctrl.layout.height * state.scale).round().max(1.0) as u32;
-                if let Some(mut pixmap) = state.ctrl.render_to_pixmap(w, h, state.scale) {
-                    rgba_premul_to_bgra_premul_in_place(pixmap.data_mut());
-                    if let Some(buf) = create_shm_buffer(&shm, &qh, w, h, pixmap.data()) {
-                        surface.attach(Some(&buf), 0, 0);
-                        surface.damage_buffer(0, 0, w as i32, h as i32);
-                        surface.commit();
+                let scale_f = state.scale.max(1) as f32;
+                let w = (state.ctrl.layout.width * scale_f).round().max(1.0) as u32;
+                let h = (state.ctrl.layout.height * scale_f).round().max(1.0) as u32;
+                let needs_alloc = match &pixmap {
+                    Some(pm) => pm.width() != w || pm.height() != h,
+                    None => true,
+                };
+                if needs_alloc {
+                    pixmap = Pixmap::new(w, h);
+                }
+                if let Some(pm) = pixmap.as_mut() {
+                    state.ctrl.render_into_pixmap(pm, scale_f);
+                    rgba_premul_to_bgra_premul_in_place(pm.data_mut());
+                    let slot_idx = shm_slots
+                        .iter()
+                        .position(|s| {
+                            s.as_ref()
+                                .map(|slot| !slot.in_use.load(Ordering::Acquire))
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or(0);
+                    let needs_slot = match &shm_slots[slot_idx] {
+                        Some(slot) => slot.width != w || slot.height != h,
+                        None => true,
+                    };
+                    if needs_slot {
+                        shm_slots[slot_idx] = ShmSlot::new(&shm, &qh, w, h);
+                    }
+                    if let Some(ref slot) = shm_slots[slot_idx] {
+                        let bytes = pm.data();
+                        if bytes.len() <= slot.size {
+                            unsafe {
+                                ptr::copy_nonoverlapping(bytes.as_ptr(), slot.ptr, bytes.len());
+                            }
+                            slot.in_use.store(true, Ordering::Release);
+                            surface.attach(Some(&slot.buffer), 0, 0);
+                            surface.damage_buffer(0, 0, w as i32, h as i32);
+                            surface.commit();
+                        }
                     }
                 }
             }
@@ -924,33 +1215,32 @@ mod wayland_shell {
             }
         }
 
+        state.ctrl.client.clear_wakeup();
         state.ctrl.client.close();
         Ok(())
     }
 
-    fn create_shm_buffer(
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<WaylandState>,
-        width: u32,
-        height: u32,
-        bgra_bytes: &[u8],
-    ) -> Option<wl_buffer::WlBuffer> {
-        let mut file = create_anonymous_file()?;
-        file.write_all(bgra_bytes).ok()?;
-        let stride = (width * 4) as i32;
-        let size = bgra_bytes.len() as i32;
-        let pool = shm.create_pool(file.as_fd(), size, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-            qh,
-            (),
-        );
-        pool.destroy();
-        Some(buffer)
+    fn compute_layer_shell_anchor(
+        mode: WindowMode,
+        popup_w: i32,
+    ) -> (zwlr_layer_surface_v1::Anchor, (i32, i32, i32, i32)) {
+        use zwlr_layer_surface_v1::Anchor;
+        if let WindowMode::Popup {
+            anchor: Some((ax, ay, aw, ah)),
+        } = mode
+        {
+            if ay < 200 {
+                let top = (ay + ah + 8).max(10);
+                let left = (ax + aw / 2 - popup_w / 2).max(10);
+                return (Anchor::Top | Anchor::Left, (top, 10, 10, left));
+            }
+            if ax > 400 {
+                return (Anchor::Bottom | Anchor::Right, (10, 10, 10, 10));
+            }
+            let left = (ax + aw / 2 - popup_w / 2).max(10);
+            return (Anchor::Bottom | Anchor::Left, (10, 10, 10, left));
+        }
+        (Anchor::Top | Anchor::Right, (10, 10, 10, 10))
     }
 
     fn create_anonymous_file() -> Option<File> {

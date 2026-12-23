@@ -2,12 +2,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use debuds_core::formatting::format_tray_tooltip;
+use debuds_core::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba, rgba_to_argb_be};
 use debuds_core::model::{AppStateSnapshot, ConnectionStatus};
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, Value};
-
-use crate::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba, rgba_to_argb_be};
 
 pub type TrayRectCallback = Arc<dyn Fn((i32, i32, i32, i32)) + Send + Sync>;
 
@@ -20,7 +19,9 @@ pub struct TrayCallbacks {
 struct SharedTrayState {
     status: String,
     tooltip: String,
-    icon_argb: Vec<u8>,
+    light_panel: bool,
+    icon_light_panel: Vec<u8>,
+    icon_dark_panel: Vec<u8>,
     visible: bool,
     registered: bool,
 }
@@ -70,7 +71,13 @@ impl StatusNotifierItem {
         let bytes = self
             .shared
             .lock()
-            .map(|s| s.icon_argb.clone())
+            .map(|s| {
+                if s.light_panel {
+                    s.icon_light_panel.clone()
+                } else {
+                    s.icon_dark_panel.clone()
+                }
+            })
             .unwrap_or_default();
         vec![(TRAY_ICON_SIZE as i32, TRAY_ICON_SIZE as i32, bytes)]
     }
@@ -81,12 +88,18 @@ impl StatusNotifierItem {
             .shared
             .lock()
             .map(|s| s.tooltip.clone())
-            .unwrap_or_else(|_| "Redmi Buds 6 Play".to_string());
+            .unwrap_or_default();
+        let body = tip
+            .strip_prefix("Redmi Buds 6 Play\n")
+            .or_else(|| tip.strip_prefix("Redmi Buds 6 Play"))
+            .unwrap_or(&tip)
+            .trim()
+            .to_string();
         (
             String::new(),
             Vec::new(),
             "Redmi Buds 6 Play".to_string(),
-            tip,
+            body,
         )
     }
 
@@ -163,11 +176,14 @@ pub struct LinuxTray {
 
 impl LinuxTray {
     pub async fn start(callbacks: TrayCallbacks) -> Arc<Self> {
-        let rgba = render_tray_icon_rgba(false);
+        let icon_light_panel = rgba_to_argb_be(&render_tray_icon_rgba(true));
+        let icon_dark_panel = rgba_to_argb_be(&render_tray_icon_rgba(false));
         let shared = Arc::new(Mutex::new(SharedTrayState {
             status: "Passive".to_string(),
             tooltip: "Redmi Buds 6 Play".to_string(),
-            icon_argb: rgba_to_argb_be(&rgba),
+            light_panel: false,
+            icon_light_panel,
+            icon_dark_panel,
             visible: false,
             registered: false,
         }));
@@ -196,7 +212,7 @@ impl LinuxTray {
     }
 
     pub fn on_state(self: &Arc<Self>, state: &AppStateSnapshot) {
-        let (should_show, need_register) = {
+        let (should_show, need_register, status_changed, tooltip_changed, icon_changed) = {
             let mut guard = match self.shared.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -207,28 +223,48 @@ impl LinuxTray {
                 ConnectionStatus::Connecting => guard.visible,
             };
             let register = show && !guard.registered;
-            if register {
-                guard.registered = true;
-            }
             guard.visible = show;
-            guard.status = if show {
-                "Active".to_string()
-            } else {
-                "Passive".to_string()
-            };
-            if show {
-                guard.tooltip = format_tray_tooltip(&state.device);
+
+            let next_status = if show { "Active" } else { "Passive" };
+            let status_changed = guard.status != next_status;
+            if status_changed {
+                guard.status = next_status.to_string();
             }
-            let light_panel = !state.resolved_dark();
-            guard.icon_argb = rgba_to_argb_be(&render_tray_icon_rgba(light_panel));
-            (show, register)
+
+            let mut tooltip_changed = false;
+            if show {
+                let next_tooltip = format_tray_tooltip(&state.device);
+                if guard.tooltip != next_tooltip {
+                    guard.tooltip = next_tooltip;
+                    tooltip_changed = true;
+                }
+            }
+
+            let light_panel = !state.system_dark;
+            let icon_changed = guard.light_panel != light_panel;
+            if icon_changed {
+                guard.light_panel = light_panel;
+            }
+
+            (
+                show,
+                register,
+                status_changed,
+                tooltip_changed,
+                icon_changed,
+            )
         };
 
+        if !need_register && !status_changed && !tooltip_changed && !icon_changed {
+            return;
+        }
+
         let conn = self.conn.lock().ok().and_then(|g| g.clone());
+        let shared = self.shared.clone();
         if let Some(conn) = conn {
             tokio::spawn(async move {
                 if need_register && let Some(unique) = conn.unique_name() {
-                    let _ = conn
+                    let res = conn
                         .call_method(
                             Some("org.kde.StatusNotifierWatcher"),
                             "/StatusNotifierWatcher",
@@ -237,6 +273,11 @@ impl LinuxTray {
                             &(unique.as_str(),),
                         )
                         .await;
+                    if res.is_ok()
+                        && let Ok(mut guard) = shared.lock()
+                    {
+                        guard.registered = true;
+                    }
                 }
                 if let Ok(iface_ref) = conn
                     .object_server()
@@ -244,10 +285,16 @@ impl LinuxTray {
                     .await
                 {
                     let emitter = iface_ref.signal_emitter();
-                    let status = if should_show { "Active" } else { "Passive" };
-                    let _ = StatusNotifierItem::new_status(emitter, status).await;
-                    let _ = StatusNotifierItem::new_tool_tip(emitter).await;
-                    let _ = StatusNotifierItem::new_icon(emitter).await;
+                    if status_changed || need_register {
+                        let status = if should_show { "Active" } else { "Passive" };
+                        let _ = StatusNotifierItem::new_status(emitter, status).await;
+                    }
+                    if tooltip_changed {
+                        let _ = StatusNotifierItem::new_tool_tip(emitter).await;
+                    }
+                    if icon_changed {
+                        let _ = StatusNotifierItem::new_icon(emitter).await;
+                    }
                 }
             });
         }

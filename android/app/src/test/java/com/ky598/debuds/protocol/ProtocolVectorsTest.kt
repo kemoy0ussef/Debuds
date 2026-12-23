@@ -286,4 +286,53 @@ class ProtocolVectorsTest {
         assertEquals(1, frames.size)
         assertTrue(RedmiBudsProtocol.isHandshakeAck(frames[0]))
     }
+
+    @Test
+    fun pushWithExplicitLengthMatchesCopyOfAcrossSplitAndOverflow() {
+        val handshake = hexToBytes(vectors.getString("handshake_ack_spec"))
+        val telemetry = hexToBytes(vectors.getJSONObject("telemetry_spec_62_byte").getString("hex"))
+        val ack = hexToBytes("FE DC BA 04 F2 00 02 00 91 EF")
+        val stream = hexToBytes("00 11 FE DC 99") + handshake + telemetry + ack
+
+        // Split-frame verification with a shared reusable buffer containing trailing garbage
+        val decoderLen = RedmiBudsProtocol.FrameDecoder()
+        val decoderCopy = RedmiBudsProtocol.FrameDecoder()
+        val reusable = ByteArray(16)
+        val decodedLen = ArrayList<RedmiBudsProtocol.Frame>()
+        val decodedCopy = ArrayList<RedmiBudsProtocol.Frame>()
+
+        // Edge cases: zero and negative lengths do nothing
+        assertTrue(decoderLen.push(reusable, 0).isEmpty())
+        assertTrue(decoderLen.push(reusable, -5).isEmpty())
+
+        var pos = 0
+        val stepSizes = intArrayOf(3, 7, 1, 11, 5)
+        var stepIdx = 0
+        while (pos < stream.size) {
+            val take = minOf(stepSizes[stepIdx % stepSizes.size], stream.size - pos)
+            reusable.fill(0xFE.toByte()) // trailing garbage must be ignored beyond `take`
+            System.arraycopy(stream, pos, reusable, 0, take)
+            decodedLen.addAll(decoderLen.push(reusable, take))
+            decodedCopy.addAll(decoderCopy.push(reusable.copyOf(take)))
+            pos += take
+            stepIdx++
+        }
+        assertEquals(decodedCopy, decodedLen)
+        assertEquals(3, decodedLen.size)
+
+        // Overflow verification with length < backing array size and length > backing array size (clamped)
+        val bigBuf = ByteArray(RedmiBudsProtocol.MAX_BUFFER_LEN + 64) { 0x22 }
+        val activeLen = RedmiBudsProtocol.MAX_BUFFER_LEN + 16
+        System.arraycopy(handshake, 0, bigBuf, activeLen - handshake.size, handshake.size)
+
+        val overflowLen = RedmiBudsProtocol.FrameDecoder().push(bigBuf, activeLen)
+        val overflowCopy = RedmiBudsProtocol.FrameDecoder().push(bigBuf.copyOf(activeLen))
+        assertEquals(overflowCopy, overflowLen)
+        assertEquals(1, overflowLen.size)
+        assertTrue(RedmiBudsProtocol.isHandshakeAck(overflowLen[0]))
+
+        val clampedFrames = RedmiBudsProtocol.FrameDecoder().push(handshake, handshake.size + 100)
+        assertEquals(1, clampedFrames.size)
+        assertTrue(RedmiBudsProtocol.isHandshakeAck(clampedFrames[0]))
+    }
 }

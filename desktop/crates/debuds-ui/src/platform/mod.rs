@@ -135,6 +135,21 @@ impl UiController {
                     }
                     self.recompute_layout(prev_height);
                     self.dirty = true;
+                } else if let Some((pending_id, prev_value)) = self.model.pending_autostart_req
+                    && pending_id == id
+                {
+                    self.model.pending_autostart_req = None;
+                    if !ok {
+                        let prev_height = self.layout.height;
+                        self.model.state.launch_at_login = prev_value;
+                        let text = error.unwrap_or_else(|| "Unable to update startup".to_string());
+                        self.model.error_hint = Some(text);
+                        self.error_hint_deadline = Some(
+                            Instant::now() + Duration::from_millis(ERROR_HINT_DURATION_MS as u64),
+                        );
+                        self.recompute_layout(prev_height);
+                        self.dirty = true;
+                    }
                 }
             }
             ServerMessage::FocusMainWindow => {
@@ -189,13 +204,13 @@ impl UiController {
 
     pub fn on_mouse_up(&mut self, logical_x: f32, logical_y: f32) {
         let pressed = self.model.pressed.take();
-        let hit = self.layout.hit_test(&self.model, logical_x, logical_y);
-        if let Some(ctrl) = pressed
-            && Some(ctrl) == hit
-        {
-            self.activate_control(ctrl);
+        if let Some(ctrl) = pressed {
+            let hit = self.layout.hit_test(&self.model, logical_x, logical_y);
+            if Some(ctrl) == hit {
+                self.activate_control(ctrl);
+            }
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     fn activate_control(&mut self, ctrl: ControlId) {
@@ -216,6 +231,13 @@ impl UiController {
                 let target = !self.model.state.auto_low_latency;
                 self.model.state.auto_low_latency = target;
                 let _ = self.client.set_auto_low_latency(target);
+            }
+            ControlId::LaunchAtLoginSwitch => {
+                let prev = self.model.state.launch_at_login;
+                let target = !prev;
+                self.model.state.launch_at_login = target;
+                let id = self.client.set_launch_at_login(target);
+                self.model.pending_autostart_req = Some((id, prev));
             }
             ControlId::ThemeOption(mode) => {
                 if self.model.state.theme != mode {
@@ -264,8 +286,8 @@ impl UiController {
         self.should_exit = true;
     }
 
-    pub fn render_to_pixmap(&mut self, width: u32, height: u32, scale: f32) -> Option<Pixmap> {
-        let mut pixmap = Pixmap::new(width.max(1), height.max(1))?;
+    pub fn render_into_pixmap(&mut self, pixmap: &mut Pixmap, scale: f32) {
+        pixmap.fill(tiny_skia::Color::TRANSPARENT);
         let mut pm_mut = pixmap.as_mut();
         render_ui(
             &self.model,
@@ -274,7 +296,6 @@ impl UiController {
             &mut self.fonts,
             &mut pm_mut,
         );
-        Some(pixmap)
     }
 }
 
@@ -306,6 +327,7 @@ mod tests {
         AppStateSnapshot {
             device,
             auto_low_latency: false,
+            launch_at_login: false,
             theme: ThemeMode::System,
             system_dark: false,
         }

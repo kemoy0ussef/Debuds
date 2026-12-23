@@ -23,20 +23,30 @@ pub fn resolve_ui_binary() -> PathBuf {
 
 pub fn spawn_ui_main() {
     let bin = resolve_ui_binary();
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     configure_detached(&mut cmd);
-    let _ = cmd.spawn();
+    if let Err(err) = cmd.spawn() {
+        debuds_core::logging::log_error(
+            "launcher",
+            &format!("failed to spawn UI main ({}): {err}", bin.display()),
+        );
+    }
 }
 
 pub fn spawn_ui_popup(anchor: Option<(i32, i32, i32, i32)>) {
     let bin = resolve_ui_binary();
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.arg("--popup");
     if let Some((x, y, w, h)) = anchor {
         cmd.arg("--anchor").arg(format!("{x},{y},{w},{h}"));
     }
     configure_detached(&mut cmd);
-    let _ = cmd.spawn();
+    if let Err(err) = cmd.spawn() {
+        debuds_core::logging::log_error(
+            "launcher",
+            &format!("failed to spawn UI popup ({}): {err}", bin.display()),
+        );
+    }
 }
 
 fn configure_detached(cmd: &mut Command) {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use debuds_core::formatting::format_tray_tooltip;
+use debuds_core::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba, rgba_to_bgra_premultiplied};
 use debuds_core::model::{AppStateSnapshot, ConnectionStatus, DeviceSnapshot};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -28,7 +29,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba, rgba_to_bgra_premultiplied};
 use crate::platform::windows::bluetooth::system_taskbar_light_mode;
 
 const TRAY_UID: u32 = 1;
@@ -48,10 +48,16 @@ pub struct TrayCallbacks {
     pub on_quit: Arc<dyn Fn() + Send + Sync>,
 }
 
+enum TrayAction {
+    LeftClick((i32, i32, i32, i32)),
+    OpenMain,
+}
+
 pub struct WindowsTray {
     hwnd: Arc<AtomicIsize>,
     latest_snapshot: Arc<Mutex<DeviceSnapshot>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    action_join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WindowsTray {
@@ -60,12 +66,29 @@ impl WindowsTray {
         let hwnd_for_thread = hwnd_slot.clone();
         let latest_snapshot = Arc::new(Mutex::new(initial));
         let snapshot_for_thread = latest_snapshot.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+
+        let (action_tx, action_rx) = std::sync::mpsc::channel::<TrayAction>();
+        let on_left_click = callbacks.on_left_click.clone();
+        let on_open_main = callbacks.on_open_main.clone();
+        let action_join = std::thread::Builder::new()
+            .name("debuds-win-tray-actions".into())
+            .spawn(move || {
+                while let Ok(action) = action_rx.recv() {
+                    match action {
+                        TrayAction::LeftClick(rect) => (on_left_click)(rect),
+                        TrayAction::OpenMain => (on_open_main)(),
+                    }
+                }
+            })
+            .ok();
 
         let join = std::thread::Builder::new()
             .name("debuds-win-tray".into())
             .spawn(move || {
                 let class_name = w!("DebudsTrayMessageWindow");
                 let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+                    let _ = ready_tx.send(false);
                     return;
                 };
                 let hinstance = HINSTANCE(module.0);
@@ -78,6 +101,7 @@ impl WindowsTray {
                 };
                 let atom = unsafe { RegisterClassW(&wnd_class) };
                 if atom == 0 {
+                    let _ = ready_tx.send(false);
                     return;
                 }
 
@@ -85,7 +109,8 @@ impl WindowsTray {
                 let icon = create_tray_hicon(system_taskbar_light_mode());
 
                 let state = Box::new(TrayWindowState {
-                    callbacks,
+                    on_quit: callbacks.on_quit,
+                    action_tx,
                     latest_snapshot: snapshot_for_thread,
                     taskbar_created_msg,
                     hicon: icon,
@@ -119,10 +144,12 @@ impl WindowsTray {
                         }
                         let _ = UnregisterClassW(class_name, Some(hinstance));
                     }
+                    let _ = ready_tx.send(false);
                     return;
                 };
 
                 hwnd_for_thread.store(hwnd.0 as isize, Ordering::Release);
+                let _ = ready_tx.send(true);
                 let _ = unsafe {
                     PostMessageW(Some(hwnd), WM_TRAY_UPDATE_SNAPSHOT, WPARAM(0), LPARAM(0))
                 };
@@ -140,10 +167,15 @@ impl WindowsTray {
             })
             .ok();
 
+        if join.is_some() {
+            let _ = ready_rx.recv();
+        }
+
         Arc::new(Self {
             hwnd: hwnd_slot,
             latest_snapshot,
             join: Mutex::new(join),
+            action_join: Mutex::new(action_join),
         })
     }
 
@@ -170,6 +202,12 @@ impl WindowsTray {
         {
             let _ = handle.join();
         }
+        if let Ok(mut guard) = self.action_join.lock()
+            && let Some(handle) = guard.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
     }
 
     fn post_message(&self, msg: u32) {
@@ -182,7 +220,8 @@ impl WindowsTray {
 }
 
 struct TrayWindowState {
-    callbacks: TrayCallbacks,
+    on_quit: Arc<dyn Fn() + Send + Sync>,
+    action_tx: std::sync::mpsc::Sender<TrayAction>,
     latest_snapshot: Arc<Mutex<DeviceSnapshot>>,
     taskbar_created_msg: u32,
     hicon: HICON,
@@ -300,8 +339,10 @@ impl TrayWindowState {
         let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
 
         match cmd.0 as usize {
-            ID_MENU_OPEN => (self.callbacks.on_open_main)(),
-            ID_MENU_QUIT => (self.callbacks.on_quit)(),
+            ID_MENU_OPEN => {
+                let _ = self.action_tx.send(TrayAction::OpenMain);
+            }
+            ID_MENU_QUIT => (self.on_quit)(),
             _ => {}
         }
     }
@@ -434,7 +475,7 @@ unsafe extern "system" fn tray_wnd_proc(
             match lparam.0 as u32 {
                 WM_LBUTTONUP => {
                     let rect = state.query_icon_rect(hwnd);
-                    (state.callbacks.on_left_click)(rect);
+                    let _ = state.action_tx.send(TrayAction::LeftClick(rect));
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     state.show_context_menu(hwnd);
