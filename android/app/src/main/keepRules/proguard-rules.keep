@@ -1,1 +1,11 @@
 # Add project-specific ProGuard / R8 rules here.
+
+# Room instantiates generated *_Impl database classes (including WorkManager's
+# androidx.work.impl.WorkDatabase_Impl) via reflection on their no-arg constructor.
+# Under AGP 9 / R8 9.5 strict keep semantics, a class-only `-keep` rule without a
+# member specification does not preserve `<init>()`, causing startup crashes.
+# WorkManager 2.11.2+ pulls Room 2.7.0+ which ships this rule upstream; kept here
+# explicitly as defense-in-depth against transitive Room version regressions.
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
