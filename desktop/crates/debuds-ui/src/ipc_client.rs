@@ -1,0 +1,606 @@
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use debuds_core::ipc::{
+    ClientMessage, ClientRequest, MAX_IPC_LINE_BYTES, ServerMessage, UiRole, decode_message,
+    encode_message,
+};
+use debuds_core::model::{AppStateSnapshot, DeviceSnapshot, ThemeMode};
+
+use crate::layout::WindowMode;
+
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub enum ConnectOutcome {
+    FocusedExisting,
+    Ready {
+        client: IpcClient,
+        rx: mpsc::Receiver<ServerMessage>,
+        initial_state: AppStateSnapshot,
+        pending_messages: Vec<ServerMessage>,
+    },
+    Failed,
+}
+
+pub struct IpcClient {
+    writer: Arc<Mutex<PlatformWriter>>,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    wakeup: Arc<Mutex<Option<WakeCallback>>>,
+    reader_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl IpcClient {
+    pub fn connect_and_bootstrap(mode: WindowMode) -> ConnectOutcome {
+        let Some((reader, writer)) = connect_or_autostart_daemon() else {
+            return ConnectOutcome::Failed;
+        };
+
+        let (tx, rx) = mpsc::channel::<ServerMessage>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let wakeup: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
+
+        let reader_closed = closed.clone();
+        let reader_wakeup = wakeup.clone();
+        let reader_join = std::thread::Builder::new()
+            .name("debuds-ui-ipc-reader".into())
+            .spawn(move || {
+                run_reader_loop(reader, tx, reader_closed, reader_wakeup);
+            })
+            .ok();
+
+        let client = Self {
+            writer: Arc::new(Mutex::new(writer)),
+            next_id: AtomicU64::new(1),
+            closed,
+            wakeup,
+            reader_join: Mutex::new(reader_join),
+        };
+
+        let mut pending_messages = Vec::new();
+
+        if matches!(mode, WindowMode::Main) {
+            let focus_id = client.send_request(ClientRequest::FocusOrOpenMain);
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(rem) {
+                    Ok(ServerMessage::CommandResult { id, ok, .. }) if id == focus_id => {
+                        if ok {
+                            client.close();
+                            return ConnectOutcome::FocusedExisting;
+                        }
+                        break;
+                    }
+                    Ok(other) => pending_messages.push(other),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let role = match mode {
+            WindowMode::Main => UiRole::Main,
+            WindowMode::Popup { .. } => UiRole::Popup,
+        };
+        let sub_id = client.send_request(ClientRequest::Subscribe { role });
+
+        let mut initial_state: Option<AppStateSnapshot> = None;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while initial_state.is_none() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok(ServerMessage::State(snap)) => {
+                    initial_state = Some(snap);
+                }
+                Ok(ServerMessage::CommandResult { id, .. }) if id == sub_id => {}
+                Ok(other) => pending_messages.push(other),
+                Err(_) => break,
+            }
+        }
+
+        let state = initial_state.unwrap_or_else(|| AppStateSnapshot {
+            device: DeviceSnapshot::initial(None),
+            auto_low_latency: false,
+            theme: ThemeMode::System,
+            system_dark: false,
+        });
+
+        ConnectOutcome::Ready {
+            client,
+            rx,
+            initial_state: state,
+            pending_messages,
+        }
+    }
+
+    pub fn set_wakeup(&self, cb: WakeCallback) {
+        if let Ok(mut guard) = self.wakeup.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn clear_wakeup(&self) {
+        if let Ok(mut guard) = self.wakeup.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn set_low_latency(&self, enabled: bool) -> u64 {
+        self.send_request(ClientRequest::SetLowLatency { enabled })
+    }
+
+    pub fn set_auto_low_latency(&self, enabled: bool) -> u64 {
+        self.send_request(ClientRequest::SetAutoLowLatency { enabled })
+    }
+
+    pub fn set_theme(&self, mode: ThemeMode) -> u64 {
+        self.send_request(ClientRequest::SetTheme { mode })
+    }
+
+    pub fn retry_connection(&self) -> u64 {
+        self.send_request(ClientRequest::RetryConnection)
+    }
+
+    pub fn quit_daemon(&self) -> u64 {
+        self.send_request(ClientRequest::QuitDaemon)
+    }
+
+    pub fn close(&self) {
+        self.clear_wakeup();
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.close();
+        }
+        if let Ok(mut guard) = self.reader_join.lock()
+            && let Some(handle) = guard.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test() -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(PlatformWriter::dummy())),
+            next_id: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(true)),
+            wakeup: Arc::new(Mutex::new(None)),
+            reader_join: Mutex::new(None),
+        }
+    }
+
+    fn send_request(&self, request: ClientRequest) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = ClientMessage { id, request };
+        if let Ok(encoded) = encode_message(&msg)
+            && let Ok(mut guard) = self.writer.lock()
+        {
+            let _ = guard.write_all(encoded.as_bytes());
+        }
+        id
+    }
+}
+
+impl Drop for IpcClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn daemon_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "debuds-daemon.exe"
+    } else {
+        "debuds-daemon"
+    }
+}
+
+fn resolve_daemon_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(daemon_binary_name());
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(daemon_binary_name())
+}
+
+fn spawn_daemon_background() {
+    let mut cmd = Command::new(resolve_daemon_binary());
+    cmd.arg("--background")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    let _ = cmd.spawn();
+}
+
+fn connect_or_autostart_daemon() -> Option<(PlatformReader, PlatformWriter)> {
+    if let Some(pair) = connect_once() {
+        return Some(pair);
+    }
+
+    spawn_daemon_background();
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        if let Some(pair) = connect_once() {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn run_reader_loop(
+    mut reader: PlatformReader,
+    tx: mpsc::Sender<ServerMessage>,
+    closed: Arc<AtomicBool>,
+    wakeup: Arc<Mutex<Option<WakeCallback>>>,
+) {
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let mut discarding_oversized = false;
+
+    loop {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        let n = match reader.read_some(&mut chunk) {
+            Ok(0) | Err(()) => break,
+            Ok(n) => n,
+        };
+
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                if !discarding_oversized
+                    && !line_buf.is_empty()
+                    && let Ok(line) = std::str::from_utf8(&line_buf)
+                    && let Ok(msg) = decode_message::<ServerMessage>(line)
+                {
+                    let _ = tx.send(msg);
+                    if let Ok(guard) = wakeup.lock()
+                        && let Some(cb) = guard.as_ref()
+                    {
+                        cb();
+                    }
+                }
+                line_buf.clear();
+                discarding_oversized = false;
+            } else if !discarding_oversized {
+                if line_buf.len() < MAX_IPC_LINE_BYTES {
+                    line_buf.push(b);
+                } else {
+                    line_buf.clear();
+                    discarding_oversized = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform_ipc {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile,
+    };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::PCWSTR;
+
+    pub struct SharedPipeHandle {
+        raw: AtomicIsize,
+    }
+
+    impl SharedPipeHandle {
+        fn new(handle: HANDLE) -> Arc<Self> {
+            Arc::new(Self {
+                raw: AtomicIsize::new(handle.0 as isize),
+            })
+        }
+
+        fn load(&self) -> Option<HANDLE> {
+            let v = self.raw.load(Ordering::Acquire);
+            if v == 0 || v == INVALID_HANDLE_VALUE.0 as isize {
+                None
+            } else {
+                Some(HANDLE(v as *mut std::ffi::c_void))
+            }
+        }
+
+        fn cancel_and_close(&self) {
+            let v = self
+                .raw
+                .swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::AcqRel);
+            if v != 0 && v != INVALID_HANDLE_VALUE.0 as isize {
+                let h = HANDLE(v as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = CancelIoEx(h, None);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    impl Drop for SharedPipeHandle {
+        fn drop(&mut self) {
+            self.cancel_and_close();
+        }
+    }
+
+    pub struct PlatformReader {
+        pipe: Arc<SharedPipeHandle>,
+        event: HANDLE,
+    }
+
+    unsafe impl Send for PlatformReader {}
+
+    impl PlatformReader {
+        pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let Some(handle) = self.pipe.load() else {
+                return Err(());
+            };
+            let mut ov = OVERLAPPED {
+                hEvent: self.event,
+                ..Default::default()
+            };
+            let mut bytes_read: u32 = 0;
+            let res = unsafe { ReadFile(handle, Some(buf), Some(&mut bytes_read), Some(&mut ov)) };
+            if res.is_ok() {
+                return Ok(bytes_read as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(());
+            }
+            let wait = unsafe { WaitForSingleObject(self.event, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                return Err(());
+            }
+            let mut transferred: u32 = 0;
+            unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }.map_err(|_| ())?;
+            Ok(transferred as usize)
+        }
+    }
+
+    impl Drop for PlatformReader {
+        fn drop(&mut self) {
+            if !self.event.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.event);
+                }
+            }
+        }
+    }
+
+    pub struct PlatformWriter {
+        pipe: Arc<SharedPipeHandle>,
+        event: HANDLE,
+    }
+
+    unsafe impl Send for PlatformWriter {}
+
+    impl PlatformWriter {
+        pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
+            let Some(handle) = self.pipe.load() else {
+                return Err(());
+            };
+            let mut offset = 0;
+            while offset < data.len() {
+                let mut ov = OVERLAPPED {
+                    hEvent: self.event,
+                    ..Default::default()
+                };
+                let mut written: u32 = 0;
+                let res = unsafe {
+                    WriteFile(
+                        handle,
+                        Some(&data[offset..]),
+                        Some(&mut written),
+                        Some(&mut ov),
+                    )
+                };
+                if res.is_ok() {
+                    offset += written as usize;
+                    continue;
+                }
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    return Err(());
+                }
+                let wait = unsafe { WaitForSingleObject(self.event, 1500) };
+                if wait != WAIT_OBJECT_0 {
+                    return Err(());
+                }
+                let mut transferred: u32 = 0;
+                unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }
+                    .map_err(|_| ())?;
+                if transferred == 0 {
+                    return Err(());
+                }
+                offset += transferred as usize;
+            }
+            Ok(())
+        }
+
+        pub fn close(&mut self) {
+            self.pipe.cancel_and_close();
+        }
+
+        #[cfg(test)]
+        pub fn dummy() -> Self {
+            Self {
+                pipe: Arc::new(SharedPipeHandle {
+                    raw: AtomicIsize::new(INVALID_HANDLE_VALUE.0 as isize),
+                }),
+                event: INVALID_HANDLE_VALUE,
+            }
+        }
+    }
+
+    impl Drop for PlatformWriter {
+        fn drop(&mut self) {
+            if !self.event.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.event);
+                }
+            }
+        }
+    }
+
+    pub fn connect_once() -> Option<(PlatformReader, PlatformWriter)> {
+        let mut wide: Vec<u16> = debuds_core::ipc::windows_pipe_name()
+            .encode_utf16()
+            .collect();
+        wide.push(0);
+
+        for attempt in 0..2 {
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            };
+
+            match handle {
+                Ok(h) => {
+                    let read_event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+                    let write_event = match unsafe { CreateEventW(None, true, false, None) } {
+                        Ok(ev) => ev,
+                        Err(_) => {
+                            unsafe {
+                                let _ = CloseHandle(read_event);
+                                let _ = CloseHandle(h);
+                            }
+                            return None;
+                        }
+                    };
+                    let shared = SharedPipeHandle::new(h);
+                    return Some((
+                        PlatformReader {
+                            pipe: shared.clone(),
+                            event: read_event,
+                        },
+                        PlatformWriter {
+                            pipe: shared,
+                            event: write_event,
+                        },
+                    ));
+                }
+                Err(_) => {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_PIPE_BUSY && attempt == 0 {
+                        let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 250) };
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform_ipc {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    pub struct PlatformReader(UnixStream);
+
+    impl PlatformReader {
+        pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            self.0.read(buf).map_err(|_| ())
+        }
+    }
+
+    pub struct PlatformWriter(Option<UnixStream>);
+
+    impl PlatformWriter {
+        pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
+            let Some(stream) = self.0.as_mut() else {
+                return Err(());
+            };
+            stream.write_all(data).map_err(|_| ())?;
+            stream.flush().map_err(|_| ())
+        }
+
+        pub fn close(&mut self) {
+            if let Some(stream) = self.0.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn dummy() -> Self {
+            Self(None)
+        }
+    }
+
+    pub fn connect_once() -> Option<(PlatformReader, PlatformWriter)> {
+        let stream = UnixStream::connect(debuds_core::ipc::unix_socket_path()).ok()?;
+        let reader_stream = stream.try_clone().ok()?;
+        Some((PlatformReader(reader_stream), PlatformWriter(Some(stream))))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod platform_ipc {
+    pub struct PlatformReader;
+    impl PlatformReader {
+        pub fn read_some(&mut self, _buf: &mut [u8]) -> Result<usize, ()> {
+            Err(())
+        }
+    }
+
+    pub struct PlatformWriter;
+    impl PlatformWriter {
+        pub fn write_all(&mut self, _data: &[u8]) -> Result<(), ()> {
+            Err(())
+        }
+        pub fn close(&mut self) {}
+
+        #[cfg(test)]
+        pub fn dummy() -> Self {
+            Self
+        }
+    }
+
+    pub fn connect_once() -> Option<(PlatformReader, PlatformWriter)> {
+        None
+    }
+}
+
+use platform_ipc::{PlatformReader, PlatformWriter, connect_once};

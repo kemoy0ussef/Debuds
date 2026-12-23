@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Debuds</string>
+    <string name="device_name">Redmi Buds 6 Play</string>
+    <string name="device_title">Redmi Buds 6 Play</string>
+
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_disconnected">Disconnected</string>
+
+    <string name="battery_section_cd">Battery levels</string>
+    <string name="battery_left">Left</string>
+    <string name="battery_right">Right</string>
+    <string name="battery_case">Case</string>
+    <string name="battery_unavailable">—</string>
+    <string name="battery_last_known">Last known</string>
+    <string name="battery_charging_cd">Charging</string>
+
+    <string name="control_low_latency">Low Latency Mode</string>
+    <string name="control_auto_low_latency">Auto Low Latency</string>
+    <string name="control_theme">Theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+
+    <string name="hint_background_access">Allow background access for instant activation</string>
+
+    <string name="footer_connecting">Connecting…</string>
+    <string name="footer_permission_needed">Bluetooth permission needed</string>
+    <string name="footer_bluetooth_off">Turn on Bluetooth</string>
+    <string name="footer_not_paired">Pair earbuds in Bluetooth settings</string>
+    <string name="footer_waiting">Waiting for your earbuds…</string>
+
+    <string name="action_retry">Retry</string>
+    <string name="action_allow">Allow</string>
+
+    <!-- Widgets & Quick Settings Tile -->
+    <string name="widget_compact_battery_label">Battery Bar</string>
+    <string name="widget_compact_battery_desc">Compact bar showing Left, Right, and Case battery levels</string>
+    <string name="widget_full_companion_label">Companion Card</string>
+    <string name="widget_full_companion_desc">Battery levels and Low Latency Mode toggle</string>
+    <string name="widget_square_battery_label">Battery Card</string>
+    <string name="widget_square_battery_desc">Square glance card for Left, Right, and Case battery</string>
+    <string name="widget_low_latency_label">Low Latency</string>
+    <string name="widget_low_latency_desc">One-tap toggle for Low Latency Mode</string>
+    <string name="qs_tile_low_latency_label">Low Latency</string>
+    <string name="widget_left_short">L</string>
+    <string name="widget_right_short">R</string>
+    <string name="widget_case_short">C</string>
+    <string name="widget_left_label">Left</string>
+    <string name="widget_right_label">Right</string>
+    <string name="widget_case_label">Case</string>
+    <string name="widget_battery_placeholder">—</string>
+    <string name="widget_status_disconnected">Disconnected</string>
+    <string name="widget_case_last_known">Last known</string>
+    <string name="widget_low_latency_mode_label">Low Latency Mode</string>
+    <string name="widget_low_latency_off">Off</string>
+</resources>

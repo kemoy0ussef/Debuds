@@ -1,0 +1,99 @@
+{
+  "handshake_request": "FE DC BA 04 51 00 03 00 03 01 EF",
+  "handshake_ack_spec": "FE DC BA C7 F4 00 05 0B 03 00 07 00 EF",
+  "handshake_ack_relaxed": [
+    {
+      "name": "varying_counter_and_status",
+      "dir": "C7",
+      "sub": "F4",
+      "payload": "42 03 00 07 01",
+      "expected_ack": true
+    },
+    {
+      "name": "four_byte_payload",
+      "dir": "C7",
+      "sub": "F4",
+      "payload": "00 03 00 07",
+      "expected_ack": true
+    },
+    {
+      "name": "wrong_property_id",
+      "dir": "C7",
+      "sub": "F4",
+      "payload": "0B 03 00 2F 00",
+      "expected_ack": false
+    },
+    {
+      "name": "truncated_payload",
+      "dir": "C7",
+      "sub": "F4",
+      "payload": "0B 03 00",
+      "expected_ack": false
+    }
+  ],
+  "battery_request": "FE DC BA C4 02 00 05 0B FF FF FF FF EF",
+  "telemetry_spec_62_byte": {
+    "hex": "FE DC BA 04 02 00 36 00 0B 12 00 52 65 64 6D 69 20 42 75 64 73 20 36 20 50 6C 61 79 05 01 20 22 20 22 02 02 0A 05 03 27 17 50 9B 02 04 01 02 05 00 03 06 02 02 04 07 5A 50 FF 02 0D 02 EF",
+    "expected": {
+      "left": { "connected": true, "percentage": 90, "is_charging": false },
+      "right": { "connected": true, "percentage": 80, "is_charging": false },
+      "case": { "connected": false }
+    }
+  },
+  "telemetry_embedded_04_07_decoy": {
+    "hex": "FE DC BA 04 02 00 0D 00 42 05 00 04 07 01 02 04 07 B2 64 D2 EF",
+    "expected": {
+      "left": { "connected": true, "percentage": 50, "is_charging": true },
+      "right": { "connected": true, "percentage": 100, "is_charging": false },
+      "case": { "connected": true, "percentage": 82, "is_charging": true }
+    }
+  },
+  "battery_byte_cases": [
+    { "raw": "FF", "status": "disconnected" },
+    { "raw": "E4", "status": "connected", "percentage": 100, "is_charging": true },
+    { "raw": "80", "status": "connected", "percentage": 0, "is_charging": true },
+    { "raw": "64", "status": "connected", "percentage": 100, "is_charging": false },
+    { "raw": "65", "status": "invalid" },
+    { "raw": "FE", "status": "invalid" }
+  ],
+  "low_latency_commands": [
+    {
+      "name": "enable_counter_90",
+      "counter": "90",
+      "enabled": true,
+      "hex": "FE DC BA C4 F2 00 05 90 03 00 2F 01 EF"
+    },
+    {
+      "name": "disable_counter_ff",
+      "counter": "FF",
+      "enabled": false,
+      "hex": "FE DC BA C4 F2 00 05 FF 03 00 2F 00 EF"
+    }
+  ],
+  "low_latency_acks": [
+    {
+      "name": "accepted",
+      "dir": "04",
+      "sub": "F2",
+      "payload": "00 90",
+      "expected_counter": "90",
+      "expected_result": "accepted"
+    },
+    {
+      "name": "rejected",
+      "dir": "04",
+      "sub": "F2",
+      "payload": "01 90",
+      "expected_counter": "90",
+      "expected_result": "rejected"
+    },
+    {
+      "name": "wrong_counter",
+      "dir": "04",
+      "sub": "F2",
+      "payload": "00 90",
+      "expected_counter": "91",
+      "expected_result": null
+    }
+  ]
+}

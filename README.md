@@ -1,0 +1,101 @@
+# Debuds
+
+A minimalist, zero-bloat companion monorepo for **Redmi Buds 6 Play** — pairing a native Kotlin/Compose Android app with a zero-GPU, pure-Rust Desktop suite (Windows & Linux).
+
+Debuds monitors Left, Right, and Charging Case battery levels (including charging states and last-known case persistence) and toggles Low-Latency (Gaming) Mode with optional auto-enable on connect over the earbuds' native Bluetooth Classic RFCOMM protocol.
+
+## Repository Layout
+
+```text
+Debuds/
+├── android/               # Native Kotlin + Jetpack Compose Android app
+├── desktop/               # Pure-Rust workspace (debuds-core, debuds-daemon, debuds-ui)
+│   ├── crates/
+│   │   ├── debuds-core/   # Protocol codec, state machine, formatting, IPC, storage
+│   │   ├── debuds-daemon/ # Headless Bluetooth + system tray daemon
+│   │   └── debuds-ui/     # On-demand CPU-rendered native window & tray popup
+│   └── packaging/linux/   # Freedesktop .desktop entry, icon, and user-local installer
+├── assets/                # Shared visual assets (icon.svg)
+├── docs/                  # Reverse-engineered protocol & hardware specification
+└── protocol-vectors/      # Cross-platform binary test vectors (vectors.json)
+```
+
+## Architecture Highlights
+
+### Android (`android/`)
+- **Pure Kotlin & Jetpack Compose** with Material 3 and Material You Dynamic Color (plus monochrome fallback).
+- **Quick Settings Tile** for one-tap Low-Latency toggling and live battery glance.
+- **4 responsive home-screen widgets** covering compact and wide layouts.
+- **Direct-Boot-safe background Bluetooth engine** using paired Classic RFCOMM sockets with automatic reconnection and stale case-battery recall.
+- **Minimal permission footprint**: zero `INTERNET`, `BLUETOOTH_SCAN`, or Location permissions.
+
+### Desktop — Windows & Linux (`desktop/`)
+- **Split-process architecture** for minimal idle memory and instant teardown:
+  - `debuds-daemon`: headless single-threaded Tokio runtime using raw Win32/Winsock Bluetooth or Linux `AF_BLUETOOTH` / `zbus` (BlueZ + StatusNotifierItem / XDG Portal) and a native System Tray icon.
+  - `debuds-ui`: on-demand pure-`std` process (no async runtime, no WebView, no GPU context — **0 MB VRAM**) powered by `tiny-skia` + `ab_glyph` CPU rendering over raw Win32, X11, and Wayland shells.
+- **Cross-platform NDJSON IPC** over Windows Named Pipes and Unix Domain Sockets, keeping the daemon alive in the tray when the UI window closes.
+
+## Measured Footprint (Release)
+
+Measured on Windows x64 against release builds (`cargo build --release --workspace` and `./gradlew assembleRelease`):
+
+| Metric | Measured Value |
+| --- | --- |
+| Android Release APK (`app-release-unsigned.apk`) | **1.35 MB** (1,414,694 bytes) |
+| Windows Daemon Binary (`debuds-daemon.exe`) | **0.69 MB** (726,528 bytes) |
+| Windows UI Binary (`debuds-ui.exe`) | **0.77 MB** (804,352 bytes) |
+| Daemon Idle RAM (Windows, 2s settle) | **1.75 MB** Private / **8.18 MB** Working Set |
+| UI Open RAM (Windows, 1s settle) | **3.59 MB** Private / **11.81 MB** Working Set |
+| UI Cold Start to Window (`HWND` ready) | **199 ms** |
+| GPU / VRAM Usage | **0 MB** (CPU software rasterization) |
+
+## Build & Test
+
+### Desktop (Windows & Linux)
+
+```bash
+cd desktop
+
+# Format check, unit + protocol vector tests, and strict lints
+cargo fmt --all --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Optimized release binaries (desktop/target/release/)
+cargo build --release --workspace
+```
+
+On Linux, install the release binaries, Freedesktop launcher, and icon to `~/.local`:
+
+```bash
+./desktop/packaging/linux/install.sh
+```
+
+### Android
+
+```bash
+cd android
+
+# Unit tests, Android lint, and release APK
+./gradlew testDebugUnitTest
+./gradlew lintDebug
+./gradlew assembleRelease
+```
+
+On Windows PowerShell (using Android Studio's bundled JBR):
+
+```powershell
+cd android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+.\gradlew testDebugUnitTest
+.\gradlew lintDebug
+.\gradlew assembleRelease
+```
+
+## Protocol & Hardware Reference
+
+Both Android and Desktop implementations share a single source of truth for the Redmi Buds 6 Play RFCOMM binary protocol:
+
+- Specification & hardware notes: [`docs/PROTOCOL_AND_HARDWARE_KNOWLEDGE.md`](docs/PROTOCOL_AND_HARDWARE_KNOWLEDGE.md)
+- Shared golden test vectors: [`protocol-vectors/vectors.json`](protocol-vectors/vectors.json)

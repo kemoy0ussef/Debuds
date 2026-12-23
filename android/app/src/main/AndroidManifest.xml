@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application
+        android:name=".DebudsApplication"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Debuds">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Debuds.Starting"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+        </activity>
+
+        <!-- Background Bluetooth connection observer (exempt system broadcasts; no BLUETOOTH_SCAN / Location) -->
+        <receiver
+            android:name=".background.BluetoothEventReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+                <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
+                <action android:name="android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED" />
+                <action android:name="android.bluetooth.device.action.BATTERY_LEVEL_CHANGED" />
+                <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Post-reboot & post-upgrade state reconciliation (only unlocked boot; never LOCKED_BOOT_COMPLETED) -->
+        <receiver
+            android:name=".background.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Internal one-tap widget action receiver -->
+        <receiver
+            android:name=".surfaces.WidgetActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.ky598.debuds.action.TOGGLE_LOW_LATENCY" />
+                <action android:name="com.ky598.debuds.action.WIDGET_NO_OP" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 1. Compact Battery Bar (4x1, resizable down to 2x1) -->
+        <receiver
+            android:name=".surfaces.CompactBatteryWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_compact_battery_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_compact_battery_info" />
+        </receiver>
+
+        <!-- 2. Full Companion Card (4x2) -->
+        <receiver
+            android:name=".surfaces.FullCompanionWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_full_companion_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_full_companion_info" />
+        </receiver>
+
+        <!-- 3. Square Battery Card (2x2) -->
+        <receiver
+            android:name=".surfaces.SquareBatteryWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_square_battery_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_square_battery_info" />
+        </receiver>
+
+        <!-- 4. One-Tap Low Latency Button (2x1 pill / 1x1 icon tile) -->
+        <receiver
+            android:name=".surfaces.LowLatencyButtonWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_low_latency_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_low_latency_info" />
+        </receiver>
+
+        <!-- 5. Android Quick Settings Tile -->
+        <service
+            android:name=".surfaces.LowLatencyTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_low_latency"
+            android:label="@string/qs_tile_low_latency_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+    </application>
+
+</manifest>

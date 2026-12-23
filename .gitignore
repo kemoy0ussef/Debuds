@@ -1,0 +1,27 @@
+# Gradle & Android build outputs
+.gradle/
+**/build/
+**/.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.iws
+*.ipr
+
+# Local config & signing credentials
+local.properties
+keystore.properties
+*.jks
+*.keystore
+
+# Rust build outputs
+target/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

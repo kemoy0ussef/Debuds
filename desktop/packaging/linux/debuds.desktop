@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Debuds
+Comment=Redmi Buds 6 Play battery and low-latency companion
+Exec=debuds-ui
+Icon=debuds
+Categories=Utility;Audio;
+StartupWMClass=com.ky598.debuds
+Terminal=false
