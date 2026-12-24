@@ -207,28 +207,27 @@ impl Drop for IpcClient {
     }
 }
 
-fn daemon_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "debuds-daemon.exe"
-    } else {
-        "debuds-daemon"
-    }
-}
+pub fn quit_running_daemon() -> bool {
+    let Some((mut reader, mut writer)) = connect_once() else {
+        return false;
+    };
 
-fn resolve_daemon_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(daemon_binary_name());
-        if sibling.is_file() {
-            return sibling;
-        }
+    let msg = ClientMessage {
+        id: 1,
+        request: ClientRequest::QuitDaemon,
+    };
+    if let Ok(encoded) = encode_message(&msg) {
+        let _ = writer.write_all(encoded.as_bytes());
     }
-    PathBuf::from(daemon_binary_name())
+
+    reader.wait_for_close(Duration::from_millis(2500));
+    writer.close();
+    true
 }
 
 fn spawn_daemon_background() {
-    let mut cmd = Command::new(resolve_daemon_binary());
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("debuds"));
+    let mut cmd = Command::new(exe);
     cmd.arg("--background")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -313,6 +312,7 @@ fn run_reader_loop(
 mod platform_ipc {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError,
@@ -433,6 +433,51 @@ mod platform_ipc {
             let mut transferred: u32 = 0;
             unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }.map_err(|_| ())?;
             Ok(transferred as usize)
+        }
+
+        pub fn wait_for_close(&mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut buf = [0u8; 512];
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                let Some(handle) = self.pipe.load() else {
+                    break;
+                };
+                let mut ov = OVERLAPPED {
+                    hEvent: self.event,
+                    ..Default::default()
+                };
+                let mut bytes_read: u32 = 0;
+                let res = unsafe {
+                    ReadFile(handle, Some(&mut buf), Some(&mut bytes_read), Some(&mut ov))
+                };
+                if res.is_ok() {
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    break;
+                }
+                let wait_ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                let wait_handles = [self.event, self.pipe.cancel_event];
+                let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, wait_ms) };
+                if wait != WAIT_OBJECT_0 {
+                    let mut transferred: u32 = 0;
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&ov));
+                        let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
+                    }
+                    break;
+                }
+                let mut transferred: u32 = 0;
+                if unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }.is_err()
+                    || transferred == 0
+                {
+                    break;
+                }
+            }
         }
     }
 
@@ -614,12 +659,29 @@ mod platform_ipc {
     use std::io::{Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     pub struct PlatformReader(UnixStream);
 
     impl PlatformReader {
         pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
             self.0.read(buf).map_err(|_| ())
+        }
+
+        pub fn wait_for_close(&mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut buf = [0u8; 512];
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                if self.0.set_read_timeout(Some(rem)).is_err() {
+                    break;
+                }
+                match self.0.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
         }
     }
 
@@ -666,6 +728,8 @@ mod platform_ipc {
         pub fn read_some(&mut self, _buf: &mut [u8]) -> Result<usize, ()> {
             Err(())
         }
+
+        pub fn wait_for_close(&mut self, _timeout: std::time::Duration) {}
     }
 
     pub struct PlatformWriter;

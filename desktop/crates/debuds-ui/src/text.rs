@@ -96,21 +96,48 @@ fn em_px_to_ab_scale(font: &FontVec, em_px: f32) -> PxScale {
 #[cfg(target_os = "windows")]
 mod dwrite_backend {
     use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
     use tiny_skia::PixmapMut;
     use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_REGULAR,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-        DWRITE_MEASURING_MODE_NATURAL, DWRITE_PIXEL_GEOMETRY, DWRITE_PIXEL_GEOMETRY_BGR,
-        DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
-        DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC, DWRITE_TEXTURE_CLEARTYPE_3x1,
-        DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteFontFace,
+        DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS,
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+        DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_METRICS,
+        DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_PIXEL_GEOMETRY, DWRITE_PIXEL_GEOMETRY_BGR, DWRITE_PIXEL_GEOMETRY_FLAT,
+        DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC,
+        DWRITE_TEXTURE_CLEARTYPE_3x1, IDWriteFactory, IDWriteFontCollection, IDWriteFontFace,
         IDWriteFontFace1,
     };
-    use windows::core::{BOOL, Interface, PCWSTR, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{BOOL, GUID, HRESULT, Interface, PCWSTR, s, w};
 
     use super::{mul_div_255, quantize_subpixel_x};
+
+    type DWriteCreateFactoryFn = unsafe extern "system" fn(
+        factory_type: DWRITE_FACTORY_TYPE,
+        iid: *const GUID,
+        factory: *mut *mut c_void,
+    ) -> HRESULT;
+
+    fn dwrite_create_factory() -> Option<IDWriteFactory> {
+        static CREATE_FN: OnceLock<Option<DWriteCreateFactoryFn>> = OnceLock::new();
+        let func = (*CREATE_FN.get_or_init(|| unsafe {
+            let hmod = LoadLibraryW(w!("dwrite.dll")).ok()?;
+            let proc = GetProcAddress(hmod, s!("DWriteCreateFactory"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                DWriteCreateFactoryFn,
+            >(proc))
+        }))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { func(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw) };
+        if hr.is_err() || raw.is_null() {
+            return None;
+        }
+        Some(unsafe { IDWriteFactory::from_raw(raw) })
+    }
 
     const MAX_CACHED_RUNS: usize = 128;
 
@@ -190,8 +217,7 @@ mod dwrite_backend {
     impl DirectWriteBackend {
         pub fn try_new() -> Option<Self> {
             unsafe {
-                let factory: IDWriteFactory =
-                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                let factory = dwrite_create_factory()?;
                 let mut collection: Option<IDWriteFontCollection> = None;
                 factory
                     .GetSystemFontCollection(&mut collection, false)

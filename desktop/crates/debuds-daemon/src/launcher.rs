@@ -1,28 +1,12 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-fn ui_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "debuds-ui.exe"
-    } else {
-        "debuds-ui"
-    }
-}
-
-pub fn resolve_ui_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(ui_binary_name());
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from(ui_binary_name())
+pub fn resolve_self_binary() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("debuds"))
 }
 
 pub fn spawn_ui_main() {
-    let bin = resolve_ui_binary();
+    let bin = resolve_self_binary();
     let mut cmd = Command::new(&bin);
     configure_detached(&mut cmd);
     if let Err(err) = cmd.spawn() {
@@ -34,7 +18,7 @@ pub fn spawn_ui_main() {
 }
 
 pub fn spawn_ui_popup(anchor: Option<(i32, i32, i32, i32)>) {
-    let bin = resolve_ui_binary();
+    let bin = resolve_self_binary();
     let mut cmd = Command::new(&bin);
     cmd.arg("--popup");
     if let Some((x, y, w, h)) = anchor {
@@ -51,7 +35,7 @@ pub fn spawn_ui_popup(anchor: Option<(i32, i32, i32, i32)>) {
 
 #[cfg(target_os = "windows")]
 pub fn spawn_ui_menu(anchor: Option<(i32, i32, i32, i32)>) {
-    let bin = resolve_ui_binary();
+    let bin = resolve_self_binary();
     let mut cmd = Command::new(&bin);
     cmd.arg("--menu");
     if let Some((x, y, w, h)) = anchor {

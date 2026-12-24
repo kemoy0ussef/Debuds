@@ -1,8 +1,3 @@
-#![cfg_attr(
-    all(target_os = "windows", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
-
 mod autostart;
 mod ipc_server;
 mod launcher;
@@ -17,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::ipc_server::IpcHub;
 
-fn main() {
+pub fn run_daemon(background: bool) {
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::UI::HiDpi::{
@@ -25,8 +20,6 @@ fn main() {
         };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-
-    let background = std::env::args().any(|arg| arg == "--background");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -71,10 +64,10 @@ fn main() {
         logging::log_error("autostart", &format!("startup sync failed: {err}"));
     }
 
-    rt.block_on(run_daemon(app_data_dir, background));
+    rt.block_on(run_daemon_async(app_data_dir, background));
 }
 
-async fn run_daemon(app_data_dir: std::path::PathBuf, background: bool) {
+async fn run_daemon_async(app_data_dir: std::path::PathBuf, background: bool) {
     let hub = IpcHub::new();
     let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

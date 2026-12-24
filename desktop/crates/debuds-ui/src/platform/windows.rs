@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use debuds_core::formatting::compute_popup_position;
@@ -10,14 +10,13 @@ use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     EndPaint, GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -40,7 +39,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, s, w};
+
+type DwmFlushFn = unsafe extern "system" fn() -> HRESULT;
+
+fn dwm_flush() -> bool {
+    static DWM_FLUSH: OnceLock<Option<DwmFlushFn>> = OnceLock::new();
+    let func = *DWM_FLUSH.get_or_init(|| unsafe {
+        let hmod = LoadLibraryW(w!("dwmapi.dll")).ok()?;
+        let proc = GetProcAddress(hmod, s!("DwmFlush"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwmFlushFn,
+        >(proc))
+    });
+    match func {
+        Some(f) => unsafe { f() }.is_ok(),
+        None => false,
+    }
+}
 
 use crate::layout::WindowMode;
 use crate::paint::rgba_premul_to_bgra_premul_in_place;
@@ -426,7 +443,7 @@ pub fn run(ctrl: UiController) {
                 false
             };
 
-            if still_animating && unsafe { DwmFlush() }.is_err() {
+            if still_animating && !dwm_flush() {
                 std::thread::sleep(Duration::from_millis(8));
             }
         }

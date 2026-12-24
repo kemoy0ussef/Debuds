@@ -9,12 +9,15 @@ Debuds monitors Left, Right, and Charging Case battery levels (including chargin
 ```text
 Debuds/
 ├── android/               # Native Kotlin + Jetpack Compose Android app
-├── desktop/               # Pure-Rust workspace (debuds-core, debuds-daemon, debuds-ui)
+├── desktop/               # Pure-Rust workspace (debuds, debuds-core, debuds-daemon, debuds-ui)
 │   ├── crates/
+│   │   ├── debuds/        # Thin multi-call binary entrypoint (Debuds.exe / debuds)
 │   │   ├── debuds-core/   # Protocol codec, state machine, formatting, IPC, storage
-│   │   ├── debuds-daemon/ # Headless Bluetooth + system tray daemon
-│   │   └── debuds-ui/     # On-demand CPU-rendered native window & tray popup
-│   └── packaging/linux/   # Freedesktop .desktop entry, icon, and user-local installer
+│   │   ├── debuds-daemon/ # Headless Bluetooth + system tray daemon library
+│   │   └── debuds-ui/     # On-demand CPU-rendered native window & tray popup library
+│   └── packaging/
+│       ├── windows/       # Inno Setup 6 installer script (debuds.iss)
+│       └── linux/         # Freedesktop .desktop entry, icon, and user-local installer
 ├── assets/                # Shared visual assets (icon.svg)
 ├── docs/                  # Reverse-engineered protocol & hardware specification
 └── protocol-vectors/      # Cross-platform binary test vectors (vectors.json)
@@ -30,9 +33,10 @@ Debuds/
 - **Minimal permission footprint**: zero `INTERNET`, `BLUETOOTH_SCAN`, or Location permissions.
 
 ### Desktop — Windows & Linux (`desktop/`)
-- **Split-process architecture** for minimal idle memory and instant teardown:
-  - `debuds-daemon`: headless single-threaded Tokio runtime using raw Win32/Winsock Bluetooth or Linux `AF_BLUETOOTH` / `zbus` (BlueZ + StatusNotifierItem / XDG Portal) and a native System Tray icon.
-  - `debuds-ui`: on-demand pure-`std` process (no async runtime, no WebView, no GPU context — **0 MB VRAM**) powered by `tiny-skia` + `ab_glyph` CPU rendering over raw Win32, X11, and Wayland shells.
+- **Multi-call single binary (`Debuds.exe` / `debuds`)** over four focused crates (`debuds`, `debuds-core`, `debuds-daemon`, `debuds-ui`), preserving split-process runtime isolation for minimal idle memory and instant teardown:
+  - `debuds --background` (`debuds-daemon`): headless single-threaded Tokio runtime using raw Win32/Winsock Bluetooth or Linux `AF_BLUETOOTH` / `zbus` (BlueZ + StatusNotifierItem / XDG Portal) and a native System Tray icon. On Windows, DirectWrite (`dwrite.dll`) and DWM (`dwmapi.dll`) are loaded dynamically only by UI windows, so the background daemon never maps them into memory.
+  - `debuds` / `debuds --popup` / `debuds --menu` (`debuds-ui`): on-demand pure-`std` UI process (zero `tokio` dependencies in `debuds-ui`, no WebView, no GPU context — **0 MB VRAM**) powered by `tiny-skia` + DirectWrite/`ab_glyph` CPU rendering over raw Win32, X11, and Wayland shells.
+  - `debuds --quit`: gracefully shuts down a running background daemon over IPC without autostarting it (used by the Windows installer/uninstaller).
 - **Cross-platform NDJSON IPC** over Windows Named Pipes and Unix Domain Sockets, keeping the daemon alive in the tray when the UI window closes.
 - **Opt-in "Start at login" toggle** (OFF by default) in the Main window, cleanly managing `HKCU\...\Run\Debuds` on Windows and `~/.config/autostart/debuds.desktop` on Linux.
 - **Lightweight std-only diagnostics**: fatal errors are appended to `<app_data_dir>/debuds.log` (auto-rolled at 256 KiB); set `DEBUDS_LOG=1` to include debug diagnostics.
@@ -44,8 +48,7 @@ Measured on Windows x64 against release builds (`cargo build --release --workspa
 | Metric | Measured Value |
 | --- | --- |
 | Android Release APK (`app-release-unsigned.apk`) | **1.35 MB** (1,414,642 bytes) |
-| Windows Daemon Binary (`debuds-daemon.exe`) | **0.76 MB** (794,112 bytes) |
-| Windows UI Binary (`debuds-ui.exe`) | **0.78 MB** (819,200 bytes) |
+| Windows Single Binary (`debuds.exe` / `Debuds.exe`) | **1.30 MB** (1,367,040 bytes) |
 | Daemon Idle RAM (Windows, 2s settle) | **1.75 MB** Private / **8.18 MB** Working Set |
 | UI Open RAM (Windows, 1s settle) | **3.59 MB** Private / **11.81 MB** Working Set |
 | UI Cold Start to Window (`HWND` ready) | **199 ms** |
@@ -63,11 +66,11 @@ cargo fmt --all --check
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Optimized release binaries (desktop/target/release/)
+# Optimized release binary (desktop/target/release/)
 cargo build --release --workspace
 ```
 
-On Linux, install the release binaries, Freedesktop launcher, and icon to `~/.local`:
+On Linux, install the release binary, Freedesktop launcher, and icon to `~/.local`:
 
 ```bash
 ./desktop/packaging/linux/install.sh
@@ -124,7 +127,14 @@ keyPassword=<key-password>
 
 ### Automated GitHub Releases
 
-`.github/workflows/release.yml` builds Android, Windows x64, and Linux x86_64 release artifacts with `SHA256SUMS.txt` and build provenance attestations. Configure these four repository secrets to enable signed Android releases (otherwise an unsigned APK is uploaded with a warning):
+`.github/workflows/release.yml` builds Android, Windows x64 (Inno Setup installer + portable zip), and Linux x86_64 release artifacts with `SHA256SUMS.txt` and build provenance attestations:
+
+- **Windows Installer:** `Debuds-<tag>-windows-x64-setup.exe` — per-user Inno Setup 6 installer (Start Menu integration, optional Desktop shortcut, graceful `--quit` on upgrade/uninstall, and autostart cleanup).
+- **Windows Portable:** `Debuds-<tag>-windows-x64-portable.zip` — standalone `Debuds.exe` with no installation required.
+- **Linux Tarball:** `Debuds-<tag>-linux-x86_64.tar.gz` — single `debuds` binary, `.desktop` entry, SVG icon, and `./install.sh` (automatically cleans up legacy `debuds-daemon` / `debuds-ui` binaries on upgrade).
+- **Android APK:** `Debuds-<tag>-android.apk` (or `-unsigned.apk` when signing secrets are omitted).
+
+Configure these four repository secrets to enable signed Android releases (otherwise an unsigned APK is uploaded with a warning):
 
 - `ANDROID_KEYSTORE_BASE64` — base64-encoded contents of your PKCS12 keystore
 - `ANDROID_KEYSTORE_PASSWORD` — keystore store password (mapped to `KEYSTORE_PASSWORD`)
@@ -146,7 +156,8 @@ Verify archive checksums against `SHA256SUMS.txt`:
 sha256sum -c SHA256SUMS.txt
 
 # Windows PowerShell
-Get-FileHash .\Debuds-v1.0.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Debuds-v1.0.0-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Debuds-v1.0.0-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 Verify the Android APK's SHA-256 signing certificate fingerprint (using `apksigner` from the Android SDK `build-tools`):

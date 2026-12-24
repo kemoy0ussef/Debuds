@@ -132,6 +132,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "debuds"
+version = "1.0.1"
+dependencies = [
+ "debuds-daemon",
+ "debuds-ui",
+ "winresource",
+]
+
+[[package]]
 name = "debuds-core"
 version = "1.0.1"
 dependencies = [
@@ -151,7 +160,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "windows",
- "winresource",
  "zbus",
 ]
 
@@ -167,7 +175,6 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-wlr",
  "windows",
- "winresource",
  "x11rb",
 ]
 

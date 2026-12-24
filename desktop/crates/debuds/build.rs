@@ -8,7 +8,7 @@ fn main() {
         res.set_icon_with_id("../../assets/debuds.ico", "1");
         res.set_manifest_file("../../assets/debuds.exe.manifest");
         res.set("ProductName", "Debuds");
-        res.set("FileDescription", "Debuds Background Service");
+        res.set("FileDescription", "Debuds — Redmi Buds 6 Play Companion");
         res.compile().expect("failed to compile Windows resources");
     }
 }

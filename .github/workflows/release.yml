@@ -135,26 +135,56 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-features
 
-      - name: Build release binaries
+      - name: Build release binary
         run: cargo build --workspace --release
 
-      - name: Package Windows x64 archive
+      - name: Package Windows x64 portable archive and installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $zipPath = "dist/Debuds-$($env:TAG)-windows-x64.zip"
-          Compress-Archive -Force -Path @(
-            "target/release/debuds-daemon.exe",
-            "target/release/debuds-ui.exe"
-          ) -DestinationPath $zipPath
-          Get-Item $zipPath | Format-Table Name, Length
+          if ($env:TAG -match '^v?(\d+\.\d+\.\d+)') {
+            $appVersion = $Matches[1]
+          } else {
+            $cargoToml = Get-Content -Raw "Cargo.toml"
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $appVersion = $Matches[1]
+            } else {
+              throw "Unable to resolve application version from TAG or Cargo.toml"
+            }
+          }
 
-      - name: Upload Windows artifact
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item "target/release/debuds.exe" "dist/stage/Debuds.exe"
+
+          $zipPath = "dist/Debuds-$($env:TAG)-windows-x64-portable.zip"
+          Compress-Archive -Force -Path "dist/stage/Debuds.exe" -DestinationPath $zipPath
+
+          $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found at $iscc"
+          }
+
+          & $iscc `
+            "/DAppVersion=$appVersion" `
+            "/DSourceExe=..\..\target\release\debuds.exe" `
+            "/DOutputDir=..\..\dist" `
+            "/DOutputBaseFilename=Debuds-$($env:TAG)-windows-x64-setup" `
+            "packaging\windows\debuds.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          Get-Item $zipPath, "dist/Debuds-$($env:TAG)-windows-x64-setup.exe" | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
-          path: desktop/dist/Debuds-${{ env.TAG }}-windows-x64.zip
+          path: |
+            desktop/dist/Debuds-${{ env.TAG }}-windows-x64-portable.zip
+            desktop/dist/Debuds-${{ env.TAG }}-windows-x64-setup.exe
           if-no-files-found: error
 
   desktop-linux:
@@ -196,7 +226,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-features
 
-      - name: Build release binaries
+      - name: Build release binary
         run: cargo build --workspace --release
 
       - name: Package Linux x86_64 tarball
@@ -205,8 +235,7 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist/stage
-          install -m 755 target/release/debuds-daemon dist/stage/debuds-daemon
-          install -m 755 target/release/debuds-ui dist/stage/debuds-ui
+          install -m 755 target/release/debuds dist/stage/debuds
           cp -r packaging/linux/* dist/stage/
           chmod +x dist/stage/install.sh
           tar -C dist/stage -czf "dist/Debuds-${TAG}-linux-x86_64.tar.gz" .

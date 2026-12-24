@@ -153,17 +153,17 @@ mod tests {
     #[test]
     fn formats_windows_run_command_with_quotes_and_background_flag() {
         assert_eq!(
-            format_windows_run_command(r"C:\Program Files\Debuds\debuds-daemon.exe"),
-            r#""C:\Program Files\Debuds\debuds-daemon.exe" --background"#
+            format_windows_run_command(r"C:\Program Files\Debuds\Debuds.exe"),
+            r#""C:\Program Files\Debuds\Debuds.exe" --background"#
         );
     }
 
     #[test]
     fn formats_linux_autostart_desktop_entry() {
-        let entry = format_linux_autostart_desktop("/usr/local/bin/debuds-daemon");
+        let entry = format_linux_autostart_desktop("/usr/local/bin/debuds");
         assert!(entry.contains("[Desktop Entry]"));
         assert!(entry.contains("Name=Debuds"));
-        assert!(entry.contains("Exec=\"/usr/local/bin/debuds-daemon\" --background"));
+        assert!(entry.contains("Exec=\"/usr/local/bin/debuds\" --background"));
         assert!(entry.contains("Terminal=false"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
     }
