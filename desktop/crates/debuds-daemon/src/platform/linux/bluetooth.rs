@@ -515,7 +515,7 @@ impl BluetoothTransport for LinuxTransport {
 }
 
 async fn next_message(stream: &mut zbus::MessageStream) -> Option<zbus::Result<zbus::Message>> {
-    use zbus::export::futures_core::Stream;
+    use futures_core::Stream;
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
 }
 

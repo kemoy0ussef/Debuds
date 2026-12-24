@@ -135,9 +135,6 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-features
 
-      - name: Run debuds-ui tests
-        run: cargo test -p debuds-ui
-
       - name: Build release binaries
         run: cargo build --workspace --release
 

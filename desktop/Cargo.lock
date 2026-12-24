@@ -145,6 +145,7 @@ name = "debuds-daemon"
 version = "1.0.1"
 dependencies = [
  "debuds-core",
+ "futures-core",
  "libc",
  "serde",
  "serde_json",

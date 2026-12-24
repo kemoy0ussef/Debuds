@@ -2,15 +2,19 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DESKTOP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-RELEASE_DIR="${DESKTOP_DIR}/target/release"
+if [[ -x "${SCRIPT_DIR}/debuds-daemon" && -x "${SCRIPT_DIR}/debuds-ui" ]]; then
+  RELEASE_DIR="${SCRIPT_DIR}"
+else
+  DESKTOP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  RELEASE_DIR="${DESKTOP_DIR}/target/release"
+fi
 
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 
 if [[ ! -x "${RELEASE_DIR}/debuds-daemon" || ! -x "${RELEASE_DIR}/debuds-ui" ]]; then
-  echo "Release binaries not found in ${RELEASE_DIR}." >&2
+  echo "Release binaries not found in ${SCRIPT_DIR} or ${RELEASE_DIR}." >&2
   echo "Build them first with: (cd \"${DESKTOP_DIR}\" && cargo build --release --workspace)" >&2
   exit 1
 fi
