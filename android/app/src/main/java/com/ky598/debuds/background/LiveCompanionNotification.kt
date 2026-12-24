@@ -88,7 +88,8 @@ class NotificationRenderCache {
  * adaptive day/night colors using the OS system theme.
  */
 object LiveCompanionNotification {
-    const val CHANNEL_ID = "debuds_live_companion"
+    const val CHANNEL_ID = "debuds_live_companion_v2"
+    private const val LEGACY_CHANNEL_ID = "debuds_live_companion"
     const val NOTIFICATION_ID = 1001
     private const val REQUEST_CODE_OPEN_APP = 500
     private const val REQUEST_CODE_TOGGLE_LOW_LATENCY = 501
@@ -102,6 +103,9 @@ object LiveCompanionNotification {
         }
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
+        if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+        }
         val existing = manager.getNotificationChannel(CHANNEL_ID)
         if (existing != null) {
             return
@@ -109,7 +113,7 @@ object LiveCompanionNotification {
         val channel = NotificationChannel(
             CHANNEL_ID,
             context.getString(R.string.control_live_companion),
-            NotificationManager.IMPORTANCE_LOW,
+            NotificationManager.IMPORTANCE_MIN,
         ).apply {
             setSound(null, null)
             enableLights(false)
@@ -160,6 +164,7 @@ object LiveCompanionNotification {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
