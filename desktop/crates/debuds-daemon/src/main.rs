@@ -18,6 +18,14 @@ use tokio::sync::{mpsc, watch};
 use crate::ipc_server::IpcHub;
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let background = std::env::args().any(|arg| arg == "--background");
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -78,8 +86,7 @@ async fn run_daemon(app_data_dir: std::path::PathBuf, background: bool) {
 
         let initial_dark = system_apps_dark_mode();
         let hub_click = hub.clone();
-        let hub_open = hub.clone();
-        let quit_tray = quit_tx.clone();
+        let hub_menu = hub.clone();
 
         let tray = WindowsTray::start(
             debuds_core::model::DeviceSnapshot::initial(None),
@@ -87,11 +94,8 @@ async fn run_daemon(app_data_dir: std::path::PathBuf, background: bool) {
                 on_left_click: Arc::new(move |rect| {
                     hub_click.toggle_popup(Some(rect));
                 }),
-                on_open_main: Arc::new(move || {
-                    hub_open.focus_or_spawn_main();
-                }),
-                on_quit: Arc::new(move || {
-                    let _ = quit_tray.send(());
+                on_right_click: Arc::new(move |rect| {
+                    hub_menu.open_tray_menu(Some(rect));
                 }),
             },
         );

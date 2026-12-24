@@ -7,7 +7,9 @@ use tiny_skia::Pixmap;
 
 use crate::layout::WindowMode;
 use crate::paint::rgba_premul_to_bgra_premul_in_place;
-use crate::platform::{PULSE_INTERVAL_MS, RELATIVE_TIME_INTERVAL_MS, UiController};
+use crate::platform::{
+    ANIM_INTERVAL_MS, PULSE_INTERVAL_MS, RELATIVE_TIME_INTERVAL_MS, UiController,
+};
 
 struct WakePipe {
     read_fd: RawFd,
@@ -56,6 +58,7 @@ impl Drop for WakePipe {
 struct TimerTracker {
     next_rel: Option<Instant>,
     next_pulse: Option<Instant>,
+    next_anim: Option<Instant>,
 }
 
 impl TimerTracker {
@@ -63,6 +66,7 @@ impl TimerTracker {
         Self {
             next_rel: None,
             next_pulse: None,
+            next_anim: None,
         }
     }
 
@@ -101,6 +105,25 @@ impl TimerTracker {
             self.next_pulse = None;
         }
 
+        if ctrl.has_active_animations() {
+            match self.next_anim {
+                Some(deadline) if now >= deadline => {
+                    ctrl.step_animations(now);
+                    if ctrl.has_active_animations() {
+                        self.next_anim = Some(now + Duration::from_millis(ANIM_INTERVAL_MS as u64));
+                    } else {
+                        self.next_anim = None;
+                    }
+                }
+                None => {
+                    self.next_anim = Some(now + Duration::from_millis(ANIM_INTERVAL_MS as u64));
+                }
+                _ => {}
+            }
+        } else {
+            self.next_anim = None;
+        }
+
         if let Some(deadline) = ctrl.error_hint_deadline
             && now >= deadline
         {
@@ -111,9 +134,14 @@ impl TimerTracker {
     fn poll_timeout_ms(&self, ctrl: &UiController) -> i32 {
         let now = Instant::now();
         let mut earliest: Option<Instant> = None;
-        for candidate in [self.next_rel, self.next_pulse, ctrl.error_hint_deadline]
-            .into_iter()
-            .flatten()
+        for candidate in [
+            self.next_rel,
+            self.next_pulse,
+            self.next_anim,
+            ctrl.error_hint_deadline,
+        ]
+        .into_iter()
+        .flatten()
         {
             earliest = Some(match earliest {
                 Some(cur) => cur.min(candidate),
@@ -173,7 +201,7 @@ mod x11_shell {
 
         let screen = &conn.setup().roots[screen_num];
         let scale = detect_x11_scale(&conn, screen.root);
-        let is_popup = ctrl.layout.is_popup;
+        let is_popup = ctrl.layout.is_popup || ctrl.layout.is_menu;
 
         let mut phys_w = (ctrl.layout.width * scale).round().max(1.0) as u16;
         let mut phys_h = (ctrl.layout.height * scale).round().max(1.0) as u16;
@@ -188,6 +216,9 @@ mod x11_shell {
             let margin = (10.0 * scale).round() as i32;
             match ctrl.model.mode {
                 WindowMode::Popup {
+                    anchor: Some(anchor),
+                }
+                | WindowMode::Menu {
                     anchor: Some(anchor),
                 } => compute_popup_position(anchor, (phys_w as i32, phys_h as i32), work, margin),
                 _ => (
@@ -348,30 +379,58 @@ mod x11_shell {
                 let _ = conn.flush();
             }
 
-            if ctrl.size_changed && is_popup {
+            if ctrl.size_changed {
                 ctrl.size_changed = false;
                 phys_w = (ctrl.layout.width * scale).round().max(1.0) as u16;
                 phys_h = (ctrl.layout.height * scale).round().max(1.0) as u16;
-                let margin = (10.0 * scale).round() as i32;
-                let (nx, ny) = match ctrl.model.mode {
-                    WindowMode::Popup {
-                        anchor: Some(anchor),
-                    } => {
-                        compute_popup_position(anchor, (phys_w as i32, phys_h as i32), work, margin)
-                    }
-                    _ => (
-                        (work.2 - phys_w as i32 - margin).max(margin),
-                        (work.3 - phys_h as i32 - margin).max(margin),
-                    ),
-                };
-                let _ = conn.configure_window(
-                    win_id,
-                    &x11rb::protocol::xproto::ConfigureWindowAux::new()
-                        .x(nx)
-                        .y(ny)
-                        .width(phys_w as u32)
-                        .height(phys_h as u32),
-                );
+                if is_popup {
+                    let margin = (10.0 * scale).round() as i32;
+                    let (nx, ny) = match ctrl.model.mode {
+                        WindowMode::Popup {
+                            anchor: Some(anchor),
+                        }
+                        | WindowMode::Menu {
+                            anchor: Some(anchor),
+                        } => compute_popup_position(
+                            anchor,
+                            (phys_w as i32, phys_h as i32),
+                            work,
+                            margin,
+                        ),
+                        _ => (
+                            (work.2 - phys_w as i32 - margin).max(margin),
+                            (work.3 - phys_h as i32 - margin).max(margin),
+                        ),
+                    };
+                    let _ = conn.configure_window(
+                        win_id,
+                        &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                            .x(nx)
+                            .y(ny)
+                            .width(phys_w as u32)
+                            .height(phys_h as u32),
+                    );
+                } else {
+                    let mut hints = [0u32; 18];
+                    hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+                    hints[5] = phys_w as u32;
+                    hints[6] = phys_h as u32;
+                    hints[7] = phys_w as u32;
+                    hints[8] = phys_h as u32;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        win_id,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    let _ = conn.configure_window(
+                        win_id,
+                        &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                            .width(phys_w as u32)
+                            .height(phys_h as u32),
+                    );
+                }
                 let _ = conn.flush();
                 ctrl.dirty = true;
             }
@@ -982,11 +1041,13 @@ mod wayland_shell {
                     ..
                 } => {
                     // Linux input KEY_ESC == 1
-                    if state.ctrl.layout.is_popup && key == 1 {
+                    if (state.ctrl.layout.is_popup || state.ctrl.layout.is_menu) && key == 1 {
                         state.closed = true;
                     }
                 }
-                wl_keyboard::Event::Leave { .. } if state.ctrl.layout.is_popup => {
+                wl_keyboard::Event::Leave { .. }
+                    if state.ctrl.layout.is_popup || state.ctrl.layout.is_menu =>
+                {
                     state.closed = true;
                 }
                 _ => {}
@@ -1041,7 +1102,7 @@ mod wayland_shell {
         }
         state.surface = Some(surface.clone());
 
-        let is_popup = state.ctrl.layout.is_popup;
+        let is_popup = state.ctrl.layout.is_popup || state.ctrl.layout.is_menu;
         let _layer_surface_hold;
         let _xdg_surface_hold;
         let _xdg_toplevel_hold;
@@ -1114,13 +1175,19 @@ mod wayland_shell {
                 break;
             }
 
-            if state.ctrl.size_changed && is_popup {
+            if state.ctrl.size_changed {
                 state.ctrl.size_changed = false;
                 if let Some(ref ls) = _layer_surface_hold {
                     ls.set_size(
                         state.ctrl.layout.width.round() as u32,
                         state.ctrl.layout.height.round() as u32,
                     );
+                    surface.commit();
+                } else if let Some(ref tl) = _xdg_toplevel_hold {
+                    let w = state.ctrl.layout.width.round() as i32;
+                    let h = state.ctrl.layout.height.round() as i32;
+                    tl.set_min_size(w, h);
+                    tl.set_max_size(w, h);
                     surface.commit();
                 }
                 state.ctrl.dirty = true;
@@ -1178,6 +1245,12 @@ mod wayland_shell {
                 break;
             }
 
+            if state.ctrl.dirty
+                || (state.ctrl.has_active_animations() && timers.next_anim.is_none())
+            {
+                continue;
+            }
+
             if let Some(guard) = event_queue.prepare_read() {
                 let timeout = timers.poll_timeout_ms(&state.ctrl);
                 let mut pfds = [
@@ -1217,6 +1290,9 @@ mod wayland_shell {
     ) -> (zwlr_layer_surface_v1::Anchor, (i32, i32, i32, i32)) {
         use zwlr_layer_surface_v1::Anchor;
         if let WindowMode::Popup {
+            anchor: Some((ax, ay, aw, ah)),
+        }
+        | WindowMode::Menu {
             anchor: Some((ax, ay, aw, ah)),
         } = mode
         {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use debuds_core::formatting::format_tray_tooltip;
-use debuds_core::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba, rgba_to_bgra_premultiplied};
+use debuds_core::icon::{TRAY_ICON_SIZE, render_tray_icon_rgba_sized, rgba_to_bgra_premultiplied};
 use debuds_core::model::{AppStateSnapshot, ConnectionStatus, DeviceSnapshot};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -18,14 +18,12 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, ICONINFO, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    CREATESTRUCTW, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, ICONINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::w;
 
@@ -37,20 +35,16 @@ const WM_TRAY_UPDATE_SNAPSHOT: u32 = WM_APP + 2;
 const WM_TRAY_REFRESH_ICON: u32 = WM_APP + 3;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 4;
 
-const ID_MENU_OPEN: usize = 1001;
-const ID_MENU_QUIT: usize = 1002;
-
 pub type TrayRectCallback = Arc<dyn Fn((i32, i32, i32, i32)) + Send + Sync>;
 
 pub struct TrayCallbacks {
     pub on_left_click: TrayRectCallback,
-    pub on_open_main: Arc<dyn Fn() + Send + Sync>,
-    pub on_quit: Arc<dyn Fn() + Send + Sync>,
+    pub on_right_click: TrayRectCallback,
 }
 
 enum TrayAction {
     LeftClick((i32, i32, i32, i32)),
-    OpenMain,
+    RightClick((i32, i32, i32, i32)),
 }
 
 pub struct WindowsTray {
@@ -69,15 +63,15 @@ impl WindowsTray {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
         let (action_tx, action_rx) = std::sync::mpsc::channel::<TrayAction>();
-        let on_left_click = callbacks.on_left_click.clone();
-        let on_open_main = callbacks.on_open_main.clone();
+        let on_left_click = callbacks.on_left_click;
+        let on_right_click = callbacks.on_right_click;
         let action_join = std::thread::Builder::new()
             .name("debuds-win-tray-actions".into())
             .spawn(move || {
                 while let Ok(action) = action_rx.recv() {
                     match action {
                         TrayAction::LeftClick(rect) => (on_left_click)(rect),
-                        TrayAction::OpenMain => (on_open_main)(),
+                        TrayAction::RightClick(rect) => (on_right_click)(rect),
                     }
                 }
             })
@@ -109,7 +103,6 @@ impl WindowsTray {
                 let icon = create_tray_hicon(system_taskbar_light_mode());
 
                 let state = Box::new(TrayWindowState {
-                    on_quit: callbacks.on_quit,
                     action_tx,
                     latest_snapshot: snapshot_for_thread,
                     taskbar_created_msg,
@@ -220,7 +213,6 @@ impl WindowsTray {
 }
 
 struct TrayWindowState {
-    on_quit: Arc<dyn Fn() + Send + Sync>,
     action_tx: std::sync::mpsc::Sender<TrayAction>,
     latest_snapshot: Arc<Mutex<DeviceSnapshot>>,
     taskbar_created_msg: u32,
@@ -314,39 +306,6 @@ impl TrayWindowState {
         }
     }
 
-    fn show_context_menu(&self, hwnd: HWND) {
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let _ = unsafe { AppendMenuW(hmenu, MF_STRING, ID_MENU_OPEN, w!("Open Debuds")) };
-        let _ = unsafe { AppendMenuW(hmenu, MF_STRING, ID_MENU_QUIT, w!("Quit")) };
-
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let _ = unsafe { SetForegroundWindow(hwnd) };
-        let cmd = unsafe {
-            TrackPopupMenu(
-                hmenu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                None,
-                hwnd,
-                None,
-            )
-        };
-        let _ = unsafe { DestroyMenu(hmenu) };
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-
-        match cmd.0 as usize {
-            ID_MENU_OPEN => {
-                let _ = self.action_tx.send(TrayAction::OpenMain);
-            }
-            ID_MENU_QUIT => (self.on_quit)(),
-            _ => {}
-        }
-    }
-
     fn query_icon_rect(&self, hwnd: HWND) -> (i32, i32, i32, i32) {
         let id = NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -379,15 +338,25 @@ fn write_wide_tip(dst: &mut [u16], text: &str) {
     }
 }
 
+fn native_tray_icon_size() -> usize {
+    let raw = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    if raw > 0 {
+        (raw as usize).clamp(16, 64)
+    } else {
+        TRAY_ICON_SIZE
+    }
+}
+
 fn create_tray_hicon(light_taskbar: bool) -> HICON {
-    let rgba = render_tray_icon_rgba(light_taskbar);
+    let size = native_tray_icon_size();
+    let rgba = render_tray_icon_rgba_sized(light_taskbar, size);
     let bgra = rgba_to_bgra_premultiplied(&rgba);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: TRAY_ICON_SIZE as i32,
-            biHeight: -(TRAY_ICON_SIZE as i32), // top-down DIB
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -413,8 +382,7 @@ fn create_tray_hicon(light_taskbar: bool) -> HICON {
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr.cast::<u8>(), bgra.len());
     }
 
-    let hbm_mask =
-        unsafe { CreateBitmap(TRAY_ICON_SIZE as i32, TRAY_ICON_SIZE as i32, 1, 1, None) };
+    let hbm_mask = unsafe { CreateBitmap(size as i32, size as i32, 1, 1, None) };
     if hbm_mask.is_invalid() {
         unsafe {
             let _ = DeleteObject(hbm_color.into());
@@ -478,7 +446,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = state.action_tx.send(TrayAction::LeftClick(rect));
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    state.show_context_menu(hwnd);
+                    let mut pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let _ = state
+                        .action_tx
+                        .send(TrayAction::RightClick((pt.x, pt.y, 1, 1)));
                 }
                 _ => {}
             }

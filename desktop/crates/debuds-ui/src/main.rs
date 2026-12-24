@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod anim;
 mod ipc_client;
 mod layout;
 mod paint;
@@ -31,6 +32,7 @@ where
     S: AsRef<str>,
 {
     let mut popup = false;
+    let mut menu = false;
     let mut anchor: Option<(i32, i32, i32, i32)> = None;
     let mut iter = args.into_iter();
 
@@ -38,6 +40,8 @@ where
         let s = arg.as_ref();
         if s == "--popup" {
             popup = true;
+        } else if s == "--menu" {
+            menu = true;
         } else if s == "--anchor" {
             if let Some(val) = iter.next() {
                 anchor = parse_anchor(val.as_ref());
@@ -47,7 +51,9 @@ where
         }
     }
 
-    if popup {
+    if menu {
+        WindowMode::Menu { anchor }
+    } else if popup {
         WindowMode::Popup { anchor }
     } else {
         WindowMode::Main
@@ -117,5 +123,16 @@ mod tests {
             parse_args(["--popup", "--anchor", "a,b,c,d"]),
             WindowMode::Popup { anchor: None }
         );
+    }
+
+    #[test]
+    fn parse_menu_with_anchor() {
+        assert_eq!(
+            parse_args(["--menu", "--anchor", "1820,1030,1,1"]),
+            WindowMode::Menu {
+                anchor: Some((1820, 1030, 1, 1))
+            }
+        );
+        assert_eq!(parse_args(["--menu"]), WindowMode::Menu { anchor: None });
     }
 }

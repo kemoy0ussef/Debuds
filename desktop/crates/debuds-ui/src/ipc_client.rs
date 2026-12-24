@@ -83,7 +83,7 @@ impl IpcClient {
 
         let role = match mode {
             WindowMode::Main => UiRole::Main,
-            WindowMode::Popup { .. } => UiRole::Popup,
+            WindowMode::Popup { .. } | WindowMode::Menu { .. } => UiRole::Popup,
         };
         let sub_id = client.send_request(ClientRequest::Subscribe { role });
 
@@ -151,7 +151,10 @@ impl IpcClient {
         self.send_request(ClientRequest::RetryConnection)
     }
 
-    #[cfg(target_os = "windows")]
+    pub fn open_main_window(&self) -> u64 {
+        self.send_request(ClientRequest::OpenMainWindow)
+    }
+
     pub fn quit_daemon(&self) -> u64 {
         self.send_request(ClientRequest::QuitDaemon)
     }

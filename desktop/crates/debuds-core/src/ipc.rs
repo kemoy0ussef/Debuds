@@ -45,6 +45,7 @@ pub enum ClientRequest {
     },
     RetryConnection,
     FocusOrOpenMain,
+    OpenMainWindow,
     QuitDaemon,
 }
 
@@ -171,6 +172,7 @@ mod tests {
             },
             ClientRequest::RetryConnection,
             ClientRequest::FocusOrOpenMain,
+            ClientRequest::OpenMainWindow,
             ClientRequest::QuitDaemon,
         ];
 

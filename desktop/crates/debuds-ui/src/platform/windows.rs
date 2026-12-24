@@ -2,22 +2,25 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use debuds_core::formatting::compute_popup_position;
 use debuds_core::icon::{TRAY_ICON_SIZE, render_earbud_icon_rgba, rgba_to_bgra_premultiplied};
 use tiny_skia::Pixmap;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    EndPaint, GetDC, HBITMAP, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject, SetDIBitsToDevice,
+    EndPaint, GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
-    GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
@@ -25,15 +28,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetSystemMenu, GetWindowLongPtrW, HICON, HTCLIENT, ICONINFO, IDC_ARROW, IDC_HAND, KillTimer,
-    LoadCursorW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
+    GetSystemMenu, GetWindowLongPtrW, HICON, HTCAPTION, HTCLIENT, ICONINFO, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MF_SEPARATOR,
+    MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU,
+    UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -128,6 +133,10 @@ struct WindowState {
 }
 
 impl WindowState {
+    fn is_transient(&self) -> bool {
+        self.ctrl.layout.is_popup || self.ctrl.layout.is_menu
+    }
+
     fn sync_timers(&mut self, hwnd: HWND) {
         let want_rel = self.ctrl.model.needs_relative_time_timer();
         if want_rel != self.timer_rel_active {
@@ -177,19 +186,48 @@ impl WindowState {
         (w, h)
     }
 
+    fn handle_size_change(&mut self, hwnd: HWND) {
+        if !self.ctrl.size_changed {
+            return;
+        }
+        self.ctrl.size_changed = false;
+        if self.is_transient() {
+            reposition_popup(hwnd, self);
+        } else {
+            let (pw, ph) = self.physical_client_size();
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    pw,
+                    ph,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.ctrl.dirty = true;
+    }
+
     fn request_repaint(&mut self, hwnd: HWND) {
         if !self.ctrl.dirty {
             return;
         }
         self.ctrl.dirty = false;
-        if self.ctrl.layout.is_popup {
-            present_layered_popup(hwnd, self);
-        } else {
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        }
+        present_layered_window(hwnd, self);
     }
+}
+
+fn is_window_animating(hwnd: HWND) -> bool {
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState };
+    if state_ptr.is_null() {
+        return false;
+    }
+    unsafe { (*state_ptr).ctrl.has_active_animations() }
 }
 
 pub fn run(ctrl: UiController) {
@@ -198,35 +236,41 @@ pub fn run(ctrl: UiController) {
     }
 
     let is_popup = ctrl.layout.is_popup;
-    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    let icon = create_earbud_icon();
+    let is_menu = ctrl.layout.is_menu;
+    let is_transient = is_popup || is_menu;
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default() }.into();
+    let (init_dpi, work_area) = initial_monitor_dpi_and_work_area(ctrl.model.mode);
+    let scale = (init_dpi as f32 / 96.0).max(0.5);
 
-    let class_name = if is_popup {
+    let (icon_lg, icon_sm) = load_window_icons(hinstance, init_dpi);
+
+    let class_name = if is_menu {
+        w!("DebudsMenuWindowClass")
+    } else if is_popup {
         w!("DebudsPopupWindowClass")
     } else {
         w!("DebudsMainWindowClass")
     };
 
-    let wc = WNDCLASSW {
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
-        hInstance: hinstance.into(),
-        hIcon: icon,
+        hInstance: hinstance,
+        hIcon: icon_lg,
+        hIconSm: icon_sm,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: class_name,
         ..Default::default()
     };
     unsafe {
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
     }
-
-    let (init_dpi, work_area) = initial_monitor_dpi_and_work_area(ctrl.model.mode);
-    let scale = (init_dpi as f32 / 96.0).max(0.5);
 
     let phys_w = (ctrl.layout.width * scale).round().max(1.0) as i32;
     let phys_h = (ctrl.layout.height * scale).round().max(1.0) as i32;
 
-    let (style, ex_style, win_x, win_y, win_w, win_h) = if is_popup {
+    let (style, ex_style, win_x, win_y, win_w, win_h) = if is_transient {
         let margin = (10.0 * scale).round() as i32;
         let (px, py) = compute_popup_xy(ctrl.model.mode, work_area, phys_w, phys_h, margin);
         (
@@ -238,22 +282,11 @@ pub fn run(ctrl: UiController) {
             phys_h,
         )
     } else {
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let ex_style = WINDOW_EX_STYLE(0);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: phys_w,
-            bottom: phys_h,
-        };
-        unsafe {
-            let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, init_dpi);
-        }
-        let ww = rect.right - rect.left;
-        let wh = rect.bottom - rect.top;
-        let wx = work_area.left + ((work_area.right - work_area.left) - ww) / 2;
-        let wy = work_area.top + ((work_area.bottom - work_area.top) - wh) / 2;
-        (style, ex_style, wx, wy, ww, wh)
+        let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
+        let ex_style = WS_EX_LAYERED | WS_EX_APPWINDOW;
+        let wx = work_area.left + ((work_area.right - work_area.left) - phys_w) / 2;
+        let wy = work_area.top + ((work_area.bottom - work_area.top) - phys_h) / 2;
+        (style, ex_style, wx, wy, phys_w, phys_h)
     };
 
     let title = w!("Debuds");
@@ -270,17 +303,14 @@ pub fn run(ctrl: UiController) {
             win_h,
             None,
             None,
-            Some(hinstance.into()),
+            Some(hinstance),
             None,
         )
     } {
         Ok(h) if !h.0.is_null() => h,
         _ => {
-            if !icon.0.is_null() {
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-            }
+            destroy_icon_if_valid(icon_lg);
+            destroy_icon_if_valid(icon_sm);
             return;
         }
     };
@@ -293,8 +323,7 @@ pub fn run(ctrl: UiController) {
         scale
     };
 
-    if !is_popup {
-        apply_immersive_dark_mode(hwnd, ctrl.model.state.resolved_dark());
+    if !is_transient {
         append_quit_menu_item(hwnd);
     }
 
@@ -320,24 +349,15 @@ pub fn run(ctrl: UiController) {
 
     // Sync window geometry if actual window DPI differs from initial monitor estimate
     if (final_scale - scale).abs() > 0.01 {
-        if is_popup {
+        if is_transient {
             reposition_popup(hwnd, &state);
         } else {
             let (pw, ph) = state.physical_client_size();
             let actual_work = monitor_work_area_for_hwnd(hwnd);
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: pw,
-                bottom: ph,
-            };
+            let wx = actual_work.left + ((actual_work.right - actual_work.left) - pw) / 2;
+            let wy = actual_work.top + ((actual_work.bottom - actual_work.top) - ph) / 2;
             unsafe {
-                let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, actual_dpi);
-                let ww = rect.right - rect.left;
-                let wh = rect.bottom - rect.top;
-                let wx = actual_work.left + ((actual_work.right - actual_work.left) - ww) / 2;
-                let wy = actual_work.top + ((actual_work.bottom - actual_work.top) - wh) / 2;
-                let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(hwnd, None, wx, wy, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
@@ -352,33 +372,68 @@ pub fn run(ctrl: UiController) {
         let _ = PostMessageW(Some(hwnd), WM_IPC_WAKE, WPARAM(0), LPARAM(0));
     }
 
-    if is_popup {
-        unsafe {
-            let state_ref = &mut *state_ptr;
-            present_layered_popup(hwnd, state_ref);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    } else {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-
-    let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let state_ref = &mut *state_ptr;
+        state_ref.ctrl.dirty = false;
+        present_layered_window(hwnd, state_ref);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    // Hybrid 0%-idle / DWM VSync-locked animation message loop
+    let mut msg = MSG::default();
+    loop {
+        if !is_window_animating(hwnd) {
+            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if res.0 <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            let mut quit = false;
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                if msg.message == WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if quit {
+                break;
+            }
+
+            let still_animating = if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+                if !ptr.is_null() {
+                    let state_ref = unsafe { &mut *ptr };
+                    if state_ref.ctrl.has_active_animations() {
+                        state_ref.ctrl.step_animations(Instant::now());
+                        state_ref.sync_timers(hwnd);
+                        state_ref.ctrl.dirty = false;
+                        present_layered_window(hwnd, state_ref);
+                    }
+                    state_ref.ctrl.has_active_animations()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if still_animating && unsafe { DwmFlush() }.is_err() {
+                std::thread::sleep(Duration::from_millis(8));
+            }
         }
     }
 
-    if !icon.0.is_null() {
-        unsafe {
-            let _ = DestroyIcon(icon);
-        }
-    }
+    destroy_icon_if_valid(icon_lg);
+    destroy_icon_if_valid(icon_sm);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -406,16 +461,12 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
 
         WM_PAINT => {
-            if state.ctrl.layout.is_popup {
-                let mut ps = PAINTSTRUCT::default();
-                unsafe {
-                    let _ = BeginPaint(hwnd, &mut ps);
-                    let _ = EndPaint(hwnd, &ps);
-                }
-                present_layered_popup(hwnd, state);
-            } else {
-                paint_main_window(hwnd, state);
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
             }
+            present_layered_window(hwnd, state);
             LRESULT(0)
         }
 
@@ -434,14 +485,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
-            if state.ctrl.dark_changed && !state.ctrl.layout.is_popup {
-                state.ctrl.dark_changed = false;
-                apply_immersive_dark_mode(hwnd, state.ctrl.model.state.resolved_dark());
-            }
-            if state.ctrl.size_changed && state.ctrl.layout.is_popup {
-                state.ctrl.size_changed = false;
-                reposition_popup(hwnd, state);
-            }
+            state.handle_size_change(hwnd);
             state.sync_timers(hwnd);
             state.request_repaint(hwnd);
             LRESULT(0)
@@ -453,10 +497,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_PULSE => state.ctrl.on_pulse_tick(),
                 TIMER_ERROR_HINT => {
                     state.ctrl.on_error_hint_expired();
-                    if state.ctrl.size_changed && state.ctrl.layout.is_popup {
-                        state.ctrl.size_changed = false;
-                        reposition_popup(hwnd, state);
-                    }
+                    state.handle_size_change(hwnd);
                 }
                 _ => {}
             }
@@ -510,10 +551,28 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
+            let (lx, ly) = unpack_logical_xy(lparam, state.scale);
+            if !state.is_transient()
+                && ly <= 38.0
+                && state
+                    .ctrl
+                    .layout
+                    .hit_test(&state.ctrl.model, lx, ly)
+                    .is_none()
+            {
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                return LRESULT(0);
+            }
             unsafe {
                 SetCapture(hwnd);
             }
-            let (lx, ly) = unpack_logical_xy(lparam, state.scale);
             state.ctrl.on_mouse_down(lx, ly);
             state.request_repaint(hwnd);
             LRESULT(0)
@@ -525,14 +584,22 @@ unsafe extern "system" fn wnd_proc(
             }
             let (lx, ly) = unpack_logical_xy(lparam, state.scale);
             state.ctrl.on_mouse_up(lx, ly);
-            if state.ctrl.dark_changed && !state.ctrl.layout.is_popup {
-                state.ctrl.dark_changed = false;
-                apply_immersive_dark_mode(hwnd, state.ctrl.model.state.resolved_dark());
+            if state.ctrl.should_exit {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
             }
-            if state.ctrl.size_changed && state.ctrl.layout.is_popup {
-                state.ctrl.size_changed = false;
-                reposition_popup(hwnd, state);
+            if state.ctrl.should_minimize {
+                state.ctrl.should_minimize = false;
+                state.ctrl.dirty = true;
+                state.request_repaint(hwnd);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                return LRESULT(0);
             }
+            state.handle_size_change(hwnd);
             state.sync_timers(hwnd);
             state.request_repaint(hwnd);
             LRESULT(0)
@@ -544,40 +611,17 @@ unsafe extern "system" fn wnd_proc(
                 state.scale = (new_dpi as f32 / 96.0).max(0.5);
                 state.ctrl.fonts.clear_glyphs();
                 let (pw, ph) = state.physical_client_size();
-                if state.ctrl.layout.is_popup {
+                if state.is_transient() {
                     reposition_popup(hwnd, state);
                 } else {
-                    let style =
-                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-                    let mut rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: pw,
-                        bottom: ph,
-                    };
                     unsafe {
-                        let _ = AdjustWindowRectExForDpi(
-                            &mut rect,
-                            style,
-                            false,
-                            WINDOW_EX_STYLE(0),
-                            new_dpi,
-                        );
                         let (x, y, flags) = if lparam.0 != 0 {
                             let suggested = *(lparam.0 as *const RECT);
                             (suggested.left, suggested.top, SWP_NOZORDER | SWP_NOACTIVATE)
                         } else {
                             (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
                         };
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            x,
-                            y,
-                            rect.right - rect.left,
-                            rect.bottom - rect.top,
-                            flags,
-                        );
+                        let _ = SetWindowPos(hwnd, None, x, y, pw, ph, flags);
                     }
                 }
                 state.ctrl.dirty = true;
@@ -587,7 +631,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_ACTIVATE => {
-            if state.ctrl.layout.is_popup && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+            if state.is_transient() && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -597,7 +641,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_KEYDOWN => {
-            if state.ctrl.layout.is_popup && wparam.0 as u16 == VK_ESCAPE.0 {
+            if state.is_transient() && wparam.0 as u16 == VK_ESCAPE.0 {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -644,18 +688,6 @@ fn unpack_logical_xy(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (px / scale, py / scale)
 }
 
-fn apply_immersive_dark_mode(hwnd: HWND, dark: bool) {
-    let val: i32 = if dark { 1 } else { 0 };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &val as *const i32 as *const c_void,
-            size_of::<i32>() as u32,
-        );
-    }
-}
-
 fn append_quit_menu_item(hwnd: HWND) {
     unsafe {
         let hmenu = GetSystemMenu(hwnd, false);
@@ -684,52 +716,7 @@ fn ensure_rendered_frame(state: &mut WindowState, pw: i32, ph: i32) -> bool {
     true
 }
 
-fn paint_main_window(hwnd: HWND, state: &mut WindowState) {
-    let (pw, ph) = state.physical_client_size();
-    if !ensure_rendered_frame(state, pw, ph) {
-        return;
-    }
-    let Some(pixmap) = state.pixmap.as_ref() else {
-        return;
-    };
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: pw,
-            biHeight: -ph, // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let mut ps = PAINTSTRUCT::default();
-    unsafe {
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if !hdc.0.is_null() {
-            let _ = SetDIBitsToDevice(
-                hdc,
-                0,
-                0,
-                pw as u32,
-                ph as u32,
-                0,
-                0,
-                0,
-                ph as u32,
-                pixmap.data().as_ptr() as *const c_void,
-                &bmi,
-                DIB_RGB_COLORS,
-            );
-        }
-        let _ = EndPaint(hwnd, &ps);
-    }
-}
-
-fn present_layered_popup(hwnd: HWND, state: &mut WindowState) {
+fn present_layered_window(hwnd: HWND, state: &mut WindowState) {
     let (pw, ph) = state.physical_client_size();
     if !ensure_rendered_frame(state, pw, ph) {
         return;
@@ -798,6 +785,9 @@ fn compute_popup_xy(
     );
     if let WindowMode::Popup {
         anchor: Some(anchor),
+    }
+    | WindowMode::Menu {
+        anchor: Some(anchor),
     } = mode
     {
         compute_popup_position(anchor, (phys_w, phys_h), work, margin)
@@ -811,6 +801,9 @@ fn compute_popup_xy(
 fn initial_monitor_dpi_and_work_area(mode: WindowMode) -> (u32, RECT) {
     let pt = match mode {
         WindowMode::Popup {
+            anchor: Some((ax, ay, aw, ah)),
+        }
+        | WindowMode::Menu {
             anchor: Some((ax, ay, aw, ah)),
         } => POINT {
             x: ax + aw / 2,
@@ -869,8 +862,46 @@ fn monitor_work_area_for_hwnd(hwnd: HWND) -> RECT {
     }
 }
 
-/// Renders a crisp 32x32 SDF earbud icon as a Win32 HICON.
-fn create_earbud_icon() -> HICON {
+fn destroy_icon_if_valid(icon: HICON) {
+    if !icon.0.is_null() {
+        unsafe {
+            let _ = DestroyIcon(icon);
+        }
+    }
+}
+
+fn load_window_icons(hinstance: HINSTANCE, dpi: u32) -> (HICON, HICON) {
+    let cx_lg = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) }.max(16);
+    let cy_lg = unsafe { GetSystemMetricsForDpi(SM_CYICON, dpi) }.max(16);
+    let cx_sm = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+    let cy_sm = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) }.max(16);
+
+    let icon_lg = load_embedded_icon(hinstance, cx_lg, cy_lg).unwrap_or_else(create_fallback_icon);
+    let icon_sm = load_embedded_icon(hinstance, cx_sm, cy_sm).unwrap_or_else(create_fallback_icon);
+    (icon_lg, icon_sm)
+}
+
+fn load_embedded_icon(hinstance: HINSTANCE, cx: i32, cy: i32) -> Option<HICON> {
+    let handle = unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(ptr::without_provenance(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    if handle.0.is_null() {
+        None
+    } else {
+        Some(HICON(handle.0))
+    }
+}
+
+/// Renders a crisp 32x32 SDF earbud icon as a fallback Win32 HICON if embedded resource loading fails.
+fn create_fallback_icon() -> HICON {
     const SIZE: usize = TRAY_ICON_SIZE;
     // Blue accent badge ink (#3B82F6 -> premultiplied BGRA)
     let rgba = render_earbud_icon_rgba([59, 130, 246]);

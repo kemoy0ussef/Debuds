@@ -19,6 +19,8 @@ mod linux;
 pub const RELATIVE_TIME_INTERVAL_MS: u32 = 15_000;
 pub const PULSE_INTERVAL_MS: u32 = 600;
 pub const ERROR_HINT_DURATION_MS: u32 = 3_000;
+#[cfg(target_os = "linux")]
+pub const ANIM_INTERVAL_MS: u32 = 8;
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -33,12 +35,12 @@ pub struct UiController {
     pub client: IpcClient,
     pub rx: mpsc::Receiver<ServerMessage>,
     pub fonts: FontCache,
-    pub last_resolved_dark: bool,
     pub should_exit: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub should_minimize: bool,
     pub should_focus_main: bool,
     pub dirty: bool,
     pub size_changed: bool,
-    pub dark_changed: bool,
     pub error_hint_deadline: Option<Instant>,
 }
 
@@ -50,7 +52,6 @@ impl UiController {
         initial_state: AppStateSnapshot,
         pending_messages: Vec<ServerMessage>,
     ) -> Self {
-        let resolved_dark = initial_state.resolved_dark();
         let model = UiModel::new(mode, initial_state, now_unix_secs());
         let layout = Layout::compute(&model);
         let mut ctrl = Self {
@@ -59,17 +60,17 @@ impl UiController {
             client,
             rx,
             fonts: FontCache::load_system(),
-            last_resolved_dark: resolved_dark,
             should_exit: false,
+            should_minimize: false,
             should_focus_main: false,
             dirty: true,
             size_changed: false,
-            dark_changed: false,
             error_hint_deadline: None,
         };
         for msg in pending_messages {
             ctrl.handle_message(msg);
         }
+        ctrl.model.snap_animations();
         ctrl
     }
 
@@ -89,11 +90,11 @@ impl UiController {
     pub fn handle_message(&mut self, msg: ServerMessage) {
         match msg {
             ServerMessage::State(new_state) => {
-                let prev_dark = self.last_resolved_dark;
                 let prev_height = self.layout.height;
 
                 self.model.now_unix_secs = now_unix_secs();
                 self.model.state = new_state;
+                self.model.sync_animation_targets(Instant::now());
                 if self.model.state.device.status != ConnectionStatus::Connecting {
                     self.model.pulse_dim = false;
                 }
@@ -108,12 +109,6 @@ impl UiController {
                     && self.model.state.device.status != ConnectionStatus::Connected
                 {
                     self.should_exit = true;
-                }
-
-                let new_dark = self.model.state.resolved_dark();
-                if new_dark != prev_dark {
-                    self.last_resolved_dark = new_dark;
-                    self.dark_changed = true;
                 }
 
                 self.recompute_layout(prev_height);
@@ -142,6 +137,7 @@ impl UiController {
                     if !ok {
                         let prev_height = self.layout.height;
                         self.model.state.launch_at_login = prev_value;
+                        self.model.sync_animation_targets(Instant::now());
                         let text = error.unwrap_or_else(|| "Unable to update startup".to_string());
                         self.model.error_hint = Some(text);
                         self.error_hint_deadline = Some(
@@ -158,7 +154,10 @@ impl UiController {
                 }
             }
             ServerMessage::DismissPopup => {
-                if matches!(self.model.mode, WindowMode::Popup { .. }) {
+                if matches!(
+                    self.model.mode,
+                    WindowMode::Popup { .. } | WindowMode::Menu { .. }
+                ) {
                     self.should_exit = true;
                 }
             }
@@ -215,6 +214,24 @@ impl UiController {
 
     fn activate_control(&mut self, ctrl: ControlId) {
         match ctrl {
+            ControlId::WindowMinimize => {
+                self.should_minimize = true;
+            }
+            ControlId::WindowClose => {
+                self.should_exit = true;
+            }
+            ControlId::OpenFullApp | ControlId::MenuOpenApp => {
+                if !self.model.open_main_sent {
+                    self.model.open_main_sent = true;
+                    let _ = self.client.open_main_window();
+                }
+            }
+            ControlId::MenuQuit => {
+                if !self.model.quit_sent {
+                    self.model.quit_sent = true;
+                    let _ = self.client.quit_daemon();
+                }
+            }
             ControlId::LowLatencySwitch => {
                 if self.model.can_toggle_low_latency() {
                     let target = !self.model.state.device.low_latency.enabled.unwrap_or(false);
@@ -230,24 +247,21 @@ impl UiController {
             ControlId::AutoLowLatencySwitch => {
                 let target = !self.model.state.auto_low_latency;
                 self.model.state.auto_low_latency = target;
+                self.model.sync_animation_targets(Instant::now());
                 let _ = self.client.set_auto_low_latency(target);
             }
             ControlId::LaunchAtLoginSwitch => {
                 let prev = self.model.state.launch_at_login;
                 let target = !prev;
                 self.model.state.launch_at_login = target;
+                self.model.sync_animation_targets(Instant::now());
                 let id = self.client.set_launch_at_login(target);
                 self.model.pending_autostart_req = Some((id, prev));
             }
             ControlId::ThemeOption(mode) => {
                 if self.model.state.theme != mode {
-                    let prev_dark = self.last_resolved_dark;
                     self.model.state.theme = mode;
-                    let new_dark = self.model.state.resolved_dark();
-                    if new_dark != prev_dark {
-                        self.last_resolved_dark = new_dark;
-                        self.dark_changed = true;
-                    }
+                    self.model.sync_animation_targets(Instant::now());
                     let _ = self.client.set_theme(mode);
                 }
             }
@@ -256,6 +270,16 @@ impl UiController {
                     let _ = self.client.retry_connection();
                 }
             }
+        }
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.model.has_active_animations()
+    }
+
+    pub fn step_animations(&mut self, now: Instant) {
+        if self.model.step_animations(now) {
+            self.dirty = true;
         }
     }
 

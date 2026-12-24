@@ -19,6 +19,21 @@ impl Rgba {
     pub const fn to_array(self) -> [u8; 4] {
         [self.0, self.1, self.2, self.3]
     }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| -> u8 {
+            (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self(
+            mix(self.0, other.0),
+            mix(self.1, other.1),
+            mix(self.2, other.2),
+            mix(self.3, other.3),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

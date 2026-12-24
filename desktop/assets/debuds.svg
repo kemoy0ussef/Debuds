@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Obsidian / Charcoal Squircle Background Gradient -->
+    <linearGradient id="bg-grad" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E212B"/>
+      <stop offset="100%" stop-color="#14151A"/>
+    </linearGradient>
+
+    <clipPath id="bg-clip">
+      <rect x="16" y="16" width="480" height="480" rx="112"/>
+    </clipPath>
+
+    <!-- Crisp Hair-Thin Glass Inner Rim -->
+    <linearGradient id="rim-grad" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="45%" stop-color="#CBD5E1" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+
+    <!-- Minimalist White / Silver Earbud Body Gradient -->
+    <linearGradient id="bud-grad" x1="120" y1="124" x2="210" y2="388" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#ECEFF5"/>
+      <stop offset="100%" stop-color="#CBD3E0"/>
+    </linearGradient>
+
+    <!-- Sky-Cyan Minimal Acoustic Accent -->
+    <linearGradient id="accent-grad" x1="256" y1="248" x2="256" y2="336" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Squircle Base -->
+  <g clip-path="url(#bg-clip)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-grad)"/>
+    <rect x="20" y="20" width="472" height="472" rx="108" stroke="url(#rim-grad)" stroke-width="4"/>
+  </g>
+
+  <!-- Minimalist Sky-Cyan Acoustic Accent Bar & Dot -->
+  <g id="accent">
+    <rect x="246" y="256" width="20" height="64" rx="10" fill="url(#accent-grad)"/>
+    <circle cx="256" cy="346" r="10" fill="#38BDF8" fill-opacity="0.88"/>
+  </g>
+
+  <!-- Left In-Ear Stem Earbud (facing inward) -->
+  <g id="earbud-left">
+    <!-- Contoured Acoustic Housing + Tapered Slender Stem -->
+    <path
+      d="M 104 196
+         C 104 152 138 124 182 124
+         L 196 124
+         C 220 124 236 142 236 168
+         L 236 206
+         C 236 232 218 250 192 250
+         L 174 250
+         C 162 250 154 258 154 270
+         L 148 366
+         C 147 380 137 388 126 388
+         C 115 388 106 379 106 366
+         L 104 196 Z"
+      fill="url(#bud-grad)"
+    />
+    <!-- Subtle Acoustic Vent Cutout -->
+    <rect x="132" y="164" width="14" height="48" rx="7" fill="#181A22"/>
+    <!-- Subtle Stem Seam Accent -->
+    <rect x="118" y="346" width="20" height="6" rx="3" fill="#94A3B8" fill-opacity="0.55"/>
+  </g>
+
+  <!-- Right In-Ear Stem Earbud (mirrored) -->
+  <g id="earbud-right" transform="translate(512 0) scale(-1 1)">
+    <path
+      d="M 104 196
+         C 104 152 138 124 182 124
+         L 196 124
+         C 220 124 236 142 236 168
+         L 236 206
+         C 236 232 218 250 192 250
+         L 174 250
+         C 162 250 154 258 154 270
+         L 148 366
+         C 147 380 137 388 126 388
+         C 115 388 106 379 106 366
+         L 104 196 Z"
+      fill="url(#bud-grad)"
+    />
+    <rect x="132" y="164" width="14" height="48" rx="7" fill="#181A22"/>
+    <rect x="118" y="346" width="20" height="6" rx="3" fill="#94A3B8" fill-opacity="0.55"/>
+  </g>
+</svg>

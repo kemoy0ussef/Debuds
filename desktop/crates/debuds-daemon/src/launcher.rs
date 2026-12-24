@@ -49,6 +49,23 @@ pub fn spawn_ui_popup(anchor: Option<(i32, i32, i32, i32)>) {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn spawn_ui_menu(anchor: Option<(i32, i32, i32, i32)>) {
+    let bin = resolve_ui_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--menu");
+    if let Some((x, y, w, h)) = anchor {
+        cmd.arg("--anchor").arg(format!("{x},{y},{w},{h}"));
+    }
+    configure_detached(&mut cmd);
+    if let Err(err) = cmd.spawn() {
+        debuds_core::logging::log_error(
+            "launcher",
+            &format!("failed to spawn UI menu ({}): {err}", bin.display()),
+        );
+    }
+}
+
 fn configure_detached(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

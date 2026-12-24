@@ -1,11 +1,17 @@
+use std::time::Instant;
+
 use debuds_core::model::{AppStateSnapshot, ConnectionStatus, ThemeMode};
 
+use crate::anim::AnimValue;
+
 pub const MAIN_LOGICAL_WIDTH: f32 = 368.0;
-pub const MAIN_LOGICAL_HEIGHT: f32 = 550.0;
 
 pub const POPUP_LOGICAL_WIDTH: f32 = 320.0;
-pub const POPUP_LOGICAL_HEIGHT_BASE: f32 = 304.0;
-pub const POPUP_LOGICAL_HEIGHT_WITH_ERROR: f32 = 326.0;
+pub const POPUP_LOGICAL_HEIGHT_BASE: f32 = 290.0;
+pub const POPUP_LOGICAL_HEIGHT_WITH_ERROR: f32 = 310.0;
+
+pub const MENU_LOGICAL_WIDTH: f32 = 176.0;
+pub const MENU_LOGICAL_HEIGHT: f32 = 82.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
@@ -13,15 +19,31 @@ pub enum WindowMode {
     Popup {
         anchor: Option<(i32, i32, i32, i32)>,
     },
+    Menu {
+        anchor: Option<(i32, i32, i32, i32)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlId {
+    WindowMinimize,
+    WindowClose,
+    OpenFullApp,
     LowLatencySwitch,
     AutoLowLatencySwitch,
     LaunchAtLoginSwitch,
     ThemeOption(ThemeMode),
     FooterRetry,
+    MenuOpenApp,
+    MenuQuit,
+}
+
+pub const fn theme_mode_index(mode: ThemeMode) -> f32 {
+    match mode {
+        ThemeMode::System => 0.0,
+        ThemeMode::Light => 1.0,
+        ThemeMode::Dark => 2.0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,12 +72,27 @@ pub struct UiModel {
     pub error_hint: Option<String>,
     pub pending_ll_req_id: Option<u64>,
     pub pending_autostart_req: Option<(u64, bool)>,
+    pub open_main_sent: bool,
+    pub quit_sent: bool,
     pub pulse_dim: bool,
     pub now_unix_secs: u64,
+    pub anim_low_latency: AnimValue,
+    pub anim_auto_low_latency: AnimValue,
+    pub anim_launch_at_login: AnimValue,
+    pub anim_theme_index: AnimValue,
 }
 
 impl UiModel {
     pub fn new(mode: WindowMode, state: AppStateSnapshot, now_unix_secs: u64) -> Self {
+        let ll_val = if state.device.low_latency.enabled == Some(true) {
+            1.0
+        } else {
+            0.0
+        };
+        let auto_val = if state.auto_low_latency { 1.0 } else { 0.0 };
+        let launch_val = if state.launch_at_login { 1.0 } else { 0.0 };
+        let theme_val = theme_mode_index(state.theme);
+
         Self {
             mode,
             state,
@@ -64,9 +101,70 @@ impl UiModel {
             error_hint: None,
             pending_ll_req_id: None,
             pending_autostart_req: None,
+            open_main_sent: false,
+            quit_sent: false,
             pulse_dim: false,
             now_unix_secs,
+            anim_low_latency: AnimValue::snap(ll_val),
+            anim_auto_low_latency: AnimValue::snap(auto_val),
+            anim_launch_at_login: AnimValue::snap(launch_val),
+            anim_theme_index: AnimValue::snap(theme_val),
         }
+    }
+
+    pub fn snap_animations(&mut self) {
+        let ll_val = if self.state.device.low_latency.enabled == Some(true) {
+            1.0
+        } else {
+            0.0
+        };
+        let auto_val = if self.state.auto_low_latency {
+            1.0
+        } else {
+            0.0
+        };
+        let launch_val = if self.state.launch_at_login { 1.0 } else { 0.0 };
+        let theme_val = theme_mode_index(self.state.theme);
+
+        self.anim_low_latency = AnimValue::snap(ll_val);
+        self.anim_auto_low_latency = AnimValue::snap(auto_val);
+        self.anim_launch_at_login = AnimValue::snap(launch_val);
+        self.anim_theme_index = AnimValue::snap(theme_val);
+    }
+
+    pub fn sync_animation_targets(&mut self, now: Instant) {
+        let ll_val = if self.state.device.low_latency.enabled == Some(true) {
+            1.0
+        } else {
+            0.0
+        };
+        let auto_val = if self.state.auto_low_latency {
+            1.0
+        } else {
+            0.0
+        };
+        let launch_val = if self.state.launch_at_login { 1.0 } else { 0.0 };
+        let theme_val = theme_mode_index(self.state.theme);
+
+        self.anim_low_latency.set_target(ll_val, now);
+        self.anim_auto_low_latency.set_target(auto_val, now);
+        self.anim_launch_at_login.set_target(launch_val, now);
+        self.anim_theme_index.set_target(theme_val, now);
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.anim_low_latency.is_active()
+            || self.anim_auto_low_latency.is_active()
+            || self.anim_launch_at_login.is_active()
+            || self.anim_theme_index.is_active()
+    }
+
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        let a = self.anim_low_latency.step(now);
+        let b = self.anim_auto_low_latency.step(now);
+        let c = self.anim_launch_at_login.step(now);
+        let d = self.anim_theme_index.step(now);
+        a || b || c || d
     }
 
     pub fn is_connected(&self) -> bool {
@@ -97,7 +195,13 @@ pub struct Layout {
     pub width: f32,
     pub height: f32,
     pub is_popup: bool,
+    pub is_menu: bool,
+    pub has_custom_titlebar: bool,
+    pub titlebar_rect: Option<Rect>,
+    pub window_minimize_btn: Option<Rect>,
+    pub window_close_btn: Option<Rect>,
     pub header_rect: Rect,
+    pub popup_open_app_btn: Option<Rect>,
     pub left_tile: Rect,
     pub right_tile: Rect,
     pub case_tile: Rect,
@@ -114,6 +218,8 @@ pub struct Layout {
     pub theme_segments: Option<[(ThemeMode, Rect); 3]>,
     pub footer_rect: Option<Rect>,
     pub footer_retry_btn: Option<Rect>,
+    pub menu_open_item: Option<Rect>,
+    pub menu_quit_item: Option<Rect>,
 }
 
 impl Layout {
@@ -121,6 +227,7 @@ impl Layout {
         match model.mode {
             WindowMode::Main => Self::compute_main(model),
             WindowMode::Popup { .. } => Self::compute_popup(model),
+            WindowMode::Menu { .. } => Self::compute_menu(),
         }
     }
 
@@ -130,16 +237,31 @@ impl Layout {
         let tile_gap = 12.0;
         let half_w = (inner_w - tile_gap) * 0.5; // 160.0
 
-        let header_rect = Rect::new(pad_x, 18.0, inner_w, 34.0);
-        let left_tile = Rect::new(pad_x, 64.0, half_w, 84.0);
-        let right_tile = Rect::new(pad_x + half_w + tile_gap, 64.0, half_w, 84.0);
-        let case_tile = Rect::new(pad_x, 160.0, inner_w, 72.0);
-        let divider_y = 246.0;
+        let has_custom_titlebar = cfg!(target_os = "windows");
+        let (titlebar_rect, window_minimize_btn, window_close_btn, header_y) =
+            if has_custom_titlebar {
+                let close_btn = Rect::new(MAIN_LOGICAL_WIDTH - 10.0 - 28.0, 6.0, 28.0, 26.0);
+                let min_btn = Rect::new(close_btn.x - 4.0 - 28.0, 6.0, 28.0, 26.0);
+                (
+                    Some(Rect::new(0.0, 0.0, MAIN_LOGICAL_WIDTH, 38.0)),
+                    Some(min_btn),
+                    Some(close_btn),
+                    40.0,
+                )
+            } else {
+                (None, None, None, 18.0)
+            };
+
+        let header_rect = Rect::new(pad_x, header_y, inner_w, 34.0);
+        let left_tile = Rect::new(pad_x, header_y + 46.0, half_w, 84.0);
+        let right_tile = Rect::new(pad_x + half_w + tile_gap, header_y + 46.0, half_w, 84.0);
+        let case_tile = Rect::new(pad_x, header_y + 142.0, inner_w, 72.0);
+        let divider_y = header_y + 228.0;
 
         let switch_w = 44.0;
         let switch_h = 24.0;
 
-        let low_latency_row = Rect::new(pad_x, 258.0, inner_w, 44.0);
+        let low_latency_row = Rect::new(pad_x, divider_y + 12.0, inner_w, 44.0);
         let low_latency_switch = Rect::new(
             pad_x + inner_w - switch_w,
             low_latency_row.y + (low_latency_row.h - switch_h) * 0.5,
@@ -150,12 +272,12 @@ impl Layout {
         let error_hint_rect = model
             .error_hint
             .as_ref()
-            .map(|_| Rect::new(pad_x, 304.0, inner_w, 16.0));
+            .map(|_| Rect::new(pad_x, low_latency_row.y + 46.0, inner_w, 16.0));
 
         let auto_y = if model.error_hint.is_some() {
-            326.0
+            low_latency_row.y + 68.0
         } else {
-            314.0
+            low_latency_row.y + 52.0
         };
         let auto_low_latency_row = Rect::new(pad_x, auto_y, inner_w, 44.0);
         let auto_low_latency_switch = Rect::new(
@@ -165,7 +287,7 @@ impl Layout {
             switch_h,
         );
 
-        let launch_y = auto_y + 54.0;
+        let launch_y = auto_y + 52.0;
         let launch_at_login_row = Rect::new(pad_x, launch_y, inner_w, 44.0);
         let launch_at_login_switch = Rect::new(
             pad_x + inner_w - switch_w,
@@ -174,7 +296,7 @@ impl Layout {
             switch_h,
         );
 
-        let theme_y = launch_y + 54.0;
+        let theme_y = launch_y + 50.0;
         let theme_row = Rect::new(pad_x, theme_y, inner_w, 46.0);
         let seg_container_w = 192.0;
         let seg_container_h = 30.0;
@@ -217,9 +339,10 @@ impl Layout {
             ),
         ];
 
-        let (footer_rect, footer_retry_btn) =
+        let theme_bottom = theme_row.y + theme_row.h;
+        let (footer_rect, footer_retry_btn, height) =
             if model.state.device.status != ConnectionStatus::Connected {
-                let footer = Rect::new(pad_x, MAIN_LOGICAL_HEIGHT - 54.0, inner_w, 38.0);
+                let footer = Rect::new(pad_x, theme_bottom + 14.0, inner_w, 38.0);
                 let btn_w = 72.0;
                 let btn_h = 28.0;
                 let btn = Rect::new(
@@ -228,16 +351,23 @@ impl Layout {
                     btn_w,
                     btn_h,
                 );
-                (Some(footer), Some(btn))
+                let h = footer.y + footer.h + 16.0;
+                (Some(footer), Some(btn), h)
             } else {
-                (None, None)
+                (None, None, theme_bottom + 18.0)
             };
 
         Self {
             width: MAIN_LOGICAL_WIDTH,
-            height: MAIN_LOGICAL_HEIGHT,
+            height,
             is_popup: false,
+            is_menu: false,
+            has_custom_titlebar,
+            titlebar_rect,
+            window_minimize_btn,
+            window_close_btn,
             header_rect,
+            popup_open_app_btn: None,
             left_tile,
             right_tile,
             case_tile,
@@ -254,6 +384,8 @@ impl Layout {
             theme_segments: Some(theme_segments),
             footer_rect,
             footer_retry_btn,
+            menu_open_item: None,
+            menu_quit_item: None,
         }
     }
 
@@ -264,14 +396,21 @@ impl Layout {
         let half_w = (inner_w - tile_gap) * 0.5; // 139.0
 
         let header_rect = Rect::new(pad_x, 14.0, inner_w, 30.0);
+        let open_btn_size = 24.0;
+        let popup_open_app_btn = Some(Rect::new(
+            header_rect.x + header_rect.w - open_btn_size,
+            header_rect.y + (header_rect.h - open_btn_size) * 0.5,
+            open_btn_size,
+            open_btn_size,
+        ));
         let left_tile = Rect::new(pad_x, 54.0, half_w, 80.0);
         let right_tile = Rect::new(pad_x + half_w + tile_gap, 54.0, half_w, 80.0);
         let case_tile = Rect::new(pad_x, 144.0, inner_w, 68.0);
-        let divider_y = 226.0;
+        let divider_y = 224.0;
 
         let switch_w = 44.0;
         let switch_h = 24.0;
-        let low_latency_row = Rect::new(pad_x, 238.0, inner_w, 46.0);
+        let low_latency_row = Rect::new(pad_x, 234.0, inner_w, 42.0);
         let low_latency_switch = Rect::new(
             pad_x + inner_w - switch_w,
             low_latency_row.y + (low_latency_row.h - switch_h) * 0.5,
@@ -282,7 +421,7 @@ impl Layout {
         let (height, error_hint_rect) = if model.error_hint.is_some() {
             (
                 POPUP_LOGICAL_HEIGHT_WITH_ERROR,
-                Some(Rect::new(pad_x, 290.0, inner_w, 18.0)),
+                Some(Rect::new(pad_x, 282.0, inner_w, 16.0)),
             )
         } else {
             (POPUP_LOGICAL_HEIGHT_BASE, None)
@@ -292,7 +431,13 @@ impl Layout {
             width: POPUP_LOGICAL_WIDTH,
             height,
             is_popup: true,
+            is_menu: false,
+            has_custom_titlebar: false,
+            titlebar_rect: None,
+            window_minimize_btn: None,
+            window_close_btn: None,
             header_rect,
+            popup_open_app_btn,
             left_tile,
             right_tile,
             case_tile,
@@ -309,10 +454,81 @@ impl Layout {
             theme_segments: None,
             footer_rect: None,
             footer_retry_btn: None,
+            menu_open_item: None,
+            menu_quit_item: None,
+        }
+    }
+
+    fn compute_menu() -> Self {
+        let pad = 6.0;
+        let item_w = MENU_LOGICAL_WIDTH - pad * 2.0;
+        let item_h = 33.0;
+        let gap = 4.0;
+        let open_item = Rect::new(pad, pad, item_w, item_h);
+        let quit_item = Rect::new(pad, pad + item_h + gap, item_w, item_h);
+        let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+        Self {
+            width: MENU_LOGICAL_WIDTH,
+            height: MENU_LOGICAL_HEIGHT,
+            is_popup: false,
+            is_menu: true,
+            has_custom_titlebar: false,
+            titlebar_rect: None,
+            window_minimize_btn: None,
+            window_close_btn: None,
+            header_rect: zero,
+            popup_open_app_btn: None,
+            left_tile: zero,
+            right_tile: zero,
+            case_tile: zero,
+            divider_y: 0.0,
+            low_latency_row: zero,
+            low_latency_switch: zero,
+            error_hint_rect: None,
+            auto_low_latency_row: None,
+            auto_low_latency_switch: None,
+            launch_at_login_row: None,
+            launch_at_login_switch: None,
+            theme_row: None,
+            theme_container: None,
+            theme_segments: None,
+            footer_rect: None,
+            footer_retry_btn: None,
+            menu_open_item: Some(open_item),
+            menu_quit_item: Some(quit_item),
         }
     }
 
     pub fn hit_test(&self, model: &UiModel, x: f32, y: f32) -> Option<ControlId> {
+        if self.is_menu {
+            if let Some(open_item) = self.menu_open_item
+                && open_item.contains(x, y)
+            {
+                return Some(ControlId::MenuOpenApp);
+            }
+            if let Some(quit_item) = self.menu_quit_item
+                && quit_item.contains(x, y)
+            {
+                return Some(ControlId::MenuQuit);
+            }
+            return None;
+        }
+        if let Some(min_btn) = self.window_minimize_btn
+            && min_btn.contains(x, y)
+        {
+            return Some(ControlId::WindowMinimize);
+        }
+        if let Some(close_btn) = self.window_close_btn
+            && close_btn.contains(x, y)
+        {
+            return Some(ControlId::WindowClose);
+        }
+        if let Some(open_btn) = self.popup_open_app_btn
+            && open_btn.contains(x, y)
+        {
+            return Some(ControlId::OpenFullApp);
+        }
         if model.can_toggle_low_latency() && self.low_latency_switch.contains(x, y) {
             return Some(ControlId::LowLatencySwitch);
         }
@@ -378,6 +594,7 @@ mod tests {
         );
         model.error_hint = Some("Unable to update mode".to_string());
         let layout = Layout::compute(&model);
+        assert!(layout.popup_open_app_btn.is_none());
 
         let mut hit_rects = vec![layout.low_latency_switch];
         hit_rects.push(layout.auto_low_latency_switch.expect("auto switch"));
@@ -451,6 +668,16 @@ mod tests {
         let base_layout = Layout::compute(&model);
         assert_eq!(base_layout.width, POPUP_LOGICAL_WIDTH);
         assert_eq!(base_layout.height, POPUP_LOGICAL_HEIGHT_BASE);
+        let open_btn = base_layout
+            .popup_open_app_btn
+            .expect("popup open full app button");
+        assert_eq!(
+            base_layout.hit_test(&model, open_btn.x + 5.0, open_btn.y + 5.0),
+            Some(ControlId::OpenFullApp)
+        );
+        assert!(!rects_overlap(open_btn, base_layout.left_tile));
+        assert!(!rects_overlap(open_btn, base_layout.right_tile));
+        assert!(!rects_overlap(open_btn, base_layout.low_latency_switch));
         assert!(base_layout.error_hint_rect.is_none());
         assert!(base_layout.auto_low_latency_row.is_none());
         assert!(base_layout.theme_row.is_none());
@@ -467,5 +694,43 @@ mod tests {
         assert_eq!(err_layout.height, POPUP_LOGICAL_HEIGHT_WITH_ERROR);
         assert!(err_layout.error_hint_rect.is_some());
         assert!(model.needs_relative_time_timer());
+    }
+
+    #[test]
+    fn menu_layout_and_dynamic_main_height() {
+        let menu_model = UiModel::new(
+            WindowMode::Menu { anchor: None },
+            sample_state(ConnectionStatus::Connected),
+            1_700_000_000,
+        );
+        let menu = Layout::compute(&menu_model);
+        assert!(menu.is_menu);
+        assert_eq!(menu.width, MENU_LOGICAL_WIDTH);
+        assert_eq!(menu.height, MENU_LOGICAL_HEIGHT);
+        let open_r = menu.menu_open_item.expect("menu open item");
+        let quit_r = menu.menu_quit_item.expect("menu quit item");
+        assert!(!rects_overlap(open_r, quit_r));
+        assert_eq!(
+            menu.hit_test(&menu_model, open_r.x + 8.0, open_r.y + 8.0),
+            Some(ControlId::MenuOpenApp)
+        );
+        assert_eq!(
+            menu.hit_test(&menu_model, quit_r.x + 8.0, quit_r.y + 8.0),
+            Some(ControlId::MenuQuit)
+        );
+
+        let main_disc = Layout::compute(&UiModel::new(
+            WindowMode::Main,
+            sample_state(ConnectionStatus::Disconnected),
+            1_700_000_000,
+        ));
+        let main_conn = Layout::compute(&UiModel::new(
+            WindowMode::Main,
+            sample_state(ConnectionStatus::Connected),
+            1_700_000_000,
+        ));
+        assert!(main_conn.height < main_disc.height);
+        assert!(main_disc.footer_rect.is_some());
+        assert!(main_conn.footer_rect.is_none());
     }
 }

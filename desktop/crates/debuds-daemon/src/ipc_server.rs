@@ -17,6 +17,8 @@ use crate::launcher;
 
 const BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(180);
 const POPUP_SPAWN_GUARD: Duration = Duration::from_millis(500);
+#[cfg(any(target_os = "windows", test))]
+const MENU_SPAWN_GUARD: Duration = Duration::from_millis(250);
 
 struct ConnectedClient {
     role: UiRole,
@@ -28,6 +30,8 @@ pub struct IpcHub {
     next_client_id: AtomicU64,
     last_popup_closed_at: Mutex<Option<Instant>>,
     popup_spawn_in_flight_at: Mutex<Option<Instant>>,
+    #[cfg(any(target_os = "windows", test))]
+    menu_spawn_in_flight_at: Mutex<Option<Instant>>,
 }
 
 impl IpcHub {
@@ -37,6 +41,8 @@ impl IpcHub {
             next_client_id: AtomicU64::new(1),
             last_popup_closed_at: Mutex::new(None),
             popup_spawn_in_flight_at: Mutex::new(None),
+            #[cfg(any(target_os = "windows", test))]
+            menu_spawn_in_flight_at: Mutex::new(None),
         })
     }
 
@@ -108,8 +114,15 @@ impl IpcHub {
     }
 
     pub fn focus_or_spawn_main(&self) {
-        if !self.focus_existing_main() {
-            launcher::spawn_ui_main();
+        self.focus_or_spawn_main_with(launcher::spawn_ui_main);
+    }
+
+    fn focus_or_spawn_main_with<F: FnOnce()>(&self, spawn: F) -> bool {
+        if self.focus_existing_main() {
+            true
+        } else {
+            spawn();
+            false
         }
     }
 
@@ -146,6 +159,26 @@ impl IpcHub {
         if let Ok(mut in_flight) = self.popup_spawn_in_flight_at.lock() {
             if let Some(started_at) = *in_flight
                 && started_at.elapsed() < POPUP_SPAWN_GUARD
+            {
+                return false;
+            }
+            *in_flight = Some(Instant::now());
+        }
+        spawn();
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn open_tray_menu(&self, anchor: Option<(i32, i32, i32, i32)>) {
+        self.open_tray_menu_with(|| launcher::spawn_ui_menu(anchor));
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn open_tray_menu_with<F: FnOnce()>(&self, spawn: F) -> bool {
+        let _ = self.dismiss_popups();
+        if let Ok(mut in_flight) = self.menu_spawn_in_flight_at.lock() {
+            if let Some(started_at) = *in_flight
+                && started_at.elapsed() < MENU_SPAWN_GUARD
             {
                 return false;
             }
@@ -427,6 +460,15 @@ async fn handle_client_stream<S>(
                         error: Some("no_main_window".to_string()),
                     });
                 }
+            }
+            ClientRequest::OpenMainWindow => {
+                hub.focus_or_spawn_main();
+                hub.dismiss_popups();
+                let _ = out_tx.send(ServerMessage::CommandResult {
+                    id: msg.id,
+                    ok: true,
+                    error: None,
+                });
             }
             ClientRequest::QuitDaemon => {
                 let _ = out_tx.send(ServerMessage::CommandResult {
@@ -850,6 +892,28 @@ mod tests {
             let dismiss_evt = read_msg(&mut popup_reader).await;
             assert_eq!(dismiss_evt, ServerMessage::DismissPopup);
 
+            // 6. OpenMainWindow from Popup focuses existing Main, dismisses Popup, and returns ok=true
+            let open_req = encode_message(&ClientMessage {
+                id: 6,
+                request: ClientRequest::OpenMainWindow,
+            })
+            .expect("encode");
+            popup_w.write_all(open_req.as_bytes()).await.expect("write");
+            let main_focus_from_popup = read_msg(&mut main_reader).await;
+            assert_eq!(main_focus_from_popup, ServerMessage::FocusMainWindow);
+            let popup_msg1 = read_msg(&mut popup_reader).await;
+            let popup_msg2 = read_msg(&mut popup_reader).await;
+            let expected_ack = ServerMessage::CommandResult {
+                id: 6,
+                ok: true,
+                error: None,
+            };
+            assert!(
+                (popup_msg1 == ServerMessage::DismissPopup && popup_msg2 == expected_ack)
+                    || (popup_msg1 == expected_ack && popup_msg2 == ServerMessage::DismissPopup),
+                "expected DismissPopup + CommandResult(ok=true), got ({popup_msg1:?}, {popup_msg2:?})"
+            );
+
             // Clean shutdown
             let _ = shutdown_tx.send(true);
             controller.shutdown_sync();
@@ -894,5 +958,65 @@ mod tests {
             Some(Instant::now() - POPUP_SPAWN_GUARD - Duration::from_millis(10));
         assert!(hub.toggle_popup_with(|| spawns += 1));
         assert_eq!(spawns, 2);
+    }
+
+    #[test]
+    fn open_main_focuses_existing_or_spawns_and_dismisses_popups() {
+        let hub = IpcHub::new();
+        let (popup_tx, mut popup_rx) = mpsc::unbounded_channel();
+        let popup_id = hub.register_client(popup_tx);
+        hub.set_client_role(popup_id, UiRole::Popup);
+
+        // No Main window connected -> spawns main and dismisses popup
+        let mut spawns = 0usize;
+        assert!(!hub.focus_or_spawn_main_with(|| spawns += 1));
+        assert_eq!(spawns, 1);
+        assert!(hub.dismiss_popups());
+        assert_eq!(popup_rx.try_recv().ok(), Some(ServerMessage::DismissPopup));
+
+        // With Main window connected -> focuses existing main (no spawn) and dismisses popup
+        let (main_tx, mut main_rx) = mpsc::unbounded_channel();
+        let main_id = hub.register_client(main_tx);
+        hub.set_client_role(main_id, UiRole::Main);
+
+        assert!(hub.focus_or_spawn_main_with(|| spawns += 1));
+        assert_eq!(spawns, 1);
+        assert_eq!(
+            main_rx.try_recv().ok(),
+            Some(ServerMessage::FocusMainWindow)
+        );
+        assert!(hub.dismiss_popups());
+        assert_eq!(popup_rx.try_recv().ok(), Some(ServerMessage::DismissPopup));
+    }
+
+    #[test]
+    fn open_tray_menu_dismisses_popups_and_guards_double_right_click() {
+        let hub = IpcHub::new();
+        let mut popup_spawns = 0usize;
+        let mut menu_spawns = 0usize;
+
+        // Left-click spawns popup
+        assert!(hub.toggle_popup_with(|| popup_spawns += 1));
+        assert_eq!(popup_spawns, 1);
+
+        // Register active popup client
+        let (popup_tx, mut popup_rx) = mpsc::unbounded_channel();
+        let popup_id = hub.register_client(popup_tx);
+        hub.set_client_role(popup_id, UiRole::Popup);
+
+        // Right-click immediately after left-click is NOT blocked and dismisses active popup
+        assert!(hub.open_tray_menu_with(|| menu_spawns += 1));
+        assert_eq!(menu_spawns, 1);
+        assert_eq!(popup_rx.try_recv().ok(), Some(ServerMessage::DismissPopup));
+
+        // Rapid second right-click within 250ms is suppressed
+        assert!(!hub.open_tray_menu_with(|| menu_spawns += 1));
+        assert_eq!(menu_spawns, 1);
+
+        // After 250ms guard expires, right-click spawns again
+        *hub.menu_spawn_in_flight_at.lock().expect("lock") =
+            Some(Instant::now() - MENU_SPAWN_GUARD - Duration::from_millis(10));
+        assert!(hub.open_tray_menu_with(|| menu_spawns += 1));
+        assert_eq!(menu_spawns, 2);
     }
 }
