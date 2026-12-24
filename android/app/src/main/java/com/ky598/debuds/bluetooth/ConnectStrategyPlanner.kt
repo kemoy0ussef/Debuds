@@ -16,6 +16,10 @@ object ConnectStrategyPlanner {
 
     private const val BLUETOOTH_BASE_UUID_SUFFIX = "-0000-1000-8000-00805f9b34fb"
 
+    private val EXCLUDED_FULL_UUIDS: Set<String> = setOf(
+        "df21fe2c-2515-4fdb-8886-f12c4d67927c", // Google Fast Pair Event Stream (RFCOMM channel 5)
+    )
+
     private val EXCLUDED_STANDARD_SHORT_UUIDS: Set<String> = setOf(
         "00001101", // SPP (added explicitly)
         "00001108", // Headset
@@ -58,6 +62,9 @@ object ConnectStrategyPlanner {
                 val trimmed = uuidString.trim()
                 if (trimmed.isEmpty()) continue
                 val lower = trimmed.lowercase(Locale.ROOT)
+                if (EXCLUDED_FULL_UUIDS.contains(lower)) {
+                    continue
+                }
                 if (lower.endsWith(BLUETOOTH_BASE_UUID_SUFFIX) && lower.length >= 8) {
                     val shortPrefix = lower.substring(0, 8)
                     if (EXCLUDED_STANDARD_SHORT_UUIDS.contains(shortPrefix)) {

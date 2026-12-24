@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
@@ -19,10 +20,13 @@ import com.ky598.debuds.protocol.CaseBattery
 import com.ky598.debuds.protocol.ConnectionStatus
 import com.ky598.debuds.protocol.DeviceSnapshot
 import com.ky598.debuds.protocol.EarbudBattery
+import com.ky598.debuds.protocol.EpochPolicy
+import com.ky598.debuds.protocol.ThemeMode
+import java.util.Objects
+import kotlin.math.roundToInt
 
 private const val LIGHT_FG = 0xFF171717.toInt()
 private const val LIGHT_MUTED = 0xFF737373.toInt()
-private const val LIGHT_BORDER = 0xFFE5E5E5.toInt()
 private const val LIGHT_CONNECTED = 0xFF16A34A.toInt()
 private const val LIGHT_CHARGING = 0xFF2563EB.toInt()
 private const val LIGHT_LOW = 0xFFDC2626.toInt()
@@ -30,7 +34,6 @@ private const val LIGHT_DISCONNECTED_DOT = 0xFFD4D4D4.toInt()
 
 private const val DARK_FG = 0xFFFAFAFA.toInt()
 private const val DARK_MUTED = 0xFFA3A3A3.toInt()
-private const val DARK_BORDER = 0xFF292929.toInt()
 private const val DARK_CONNECTED = 0xFF34D399.toInt()
 private const val DARK_CHARGING = 0xFF60A5FA.toInt()
 private const val DARK_LOW = 0xFFF87171.toInt()
@@ -40,9 +43,10 @@ private const val CONNECTING_DOT = 0xFFA3A3A3.toInt()
 
 private data class WidgetPalette(
     val isDark: Boolean,
+    val isThemeOverridden: Boolean,
+    val dynamicColorSignature: Int,
     val fg: Int,
     val muted: Int,
-    val border: Int,
     val connected: Int,
     val charging: Int,
     val low: Int,
@@ -62,63 +66,108 @@ private data class WidgetPalette(
     val toggleOffRes: Int get() = if (isDark) R.drawable.widget_toggle_off_dark else R.drawable.widget_toggle_off_light
 
     companion object {
-        fun resolve(context: Context, isDark: Boolean): WidgetPalette {
+        fun resolve(context: Context, isDark: Boolean, isThemeOverridden: Boolean): WidgetPalette {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                return runCatching { resolveDynamic(context, isDark) }
-                    .getOrElse { forMonochrome(isDark) }
+                return runCatching { resolveDynamic(context, isDark, isThemeOverridden) }
+                    .getOrElse { forMonochrome(isDark, isThemeOverridden) }
             }
-            return forMonochrome(isDark)
+            return forMonochrome(isDark, isThemeOverridden)
         }
 
-        private fun resolveDynamic(context: Context, isDark: Boolean): WidgetPalette {
+        private fun resolveDynamic(
+            context: Context,
+            isDark: Boolean,
+            isThemeOverridden: Boolean,
+        ): WidgetPalette {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                return forMonochrome(isDark)
+                return forMonochrome(isDark, isThemeOverridden)
             }
             fun sysColor(resId: Int): Int = ContextCompat.getColor(context, resId)
 
             return if (isDark) {
+                val fg = sysColor(android.R.color.system_neutral1_10)
+                val muted = sysColor(android.R.color.system_neutral2_300)
+                val disconnectedDot = sysColor(android.R.color.system_neutral2_600)
+                val activeFg = sysColor(android.R.color.system_accent1_900)
+                val activeMuted = sysColor(android.R.color.system_accent1_800)
+                val dynamicCardBg = sysColor(android.R.color.system_neutral1_900)
+                val dynamicTileBg = sysColor(android.R.color.system_neutral2_800)
+                val dynamicActiveBg = sysColor(android.R.color.system_accent1_200)
+                val dynamicToggleOffBg = sysColor(android.R.color.system_neutral2_700)
                 WidgetPalette(
                     isDark = true,
-                    fg = sysColor(android.R.color.system_neutral1_10),
-                    muted = sysColor(android.R.color.system_neutral2_300),
-                    border = sysColor(android.R.color.system_neutral2_700),
+                    isThemeOverridden = isThemeOverridden,
+                    dynamicColorSignature = Objects.hash(
+                        fg,
+                        muted,
+                        disconnectedDot,
+                        activeFg,
+                        activeMuted,
+                        dynamicCardBg,
+                        dynamicTileBg,
+                        dynamicActiveBg,
+                        dynamicToggleOffBg,
+                    ),
+                    fg = fg,
+                    muted = muted,
                     connected = DARK_CONNECTED,
                     charging = DARK_CHARGING,
                     low = DARK_LOW,
-                    disconnectedDot = sysColor(android.R.color.system_neutral2_600),
-                    activeFg = sysColor(android.R.color.system_accent1_900),
-                    activeMuted = sysColor(android.R.color.system_accent1_800),
-                    dynamicCardBg = sysColor(android.R.color.system_neutral1_900),
-                    dynamicTileBg = sysColor(android.R.color.system_neutral2_800),
-                    dynamicActiveBg = sysColor(android.R.color.system_accent1_200),
-                    dynamicToggleOffBg = sysColor(android.R.color.system_neutral2_700),
+                    disconnectedDot = disconnectedDot,
+                    activeFg = activeFg,
+                    activeMuted = activeMuted,
+                    dynamicCardBg = dynamicCardBg,
+                    dynamicTileBg = dynamicTileBg,
+                    dynamicActiveBg = dynamicActiveBg,
+                    dynamicToggleOffBg = dynamicToggleOffBg,
                 )
             } else {
+                val fg = sysColor(android.R.color.system_neutral1_900)
+                val muted = sysColor(android.R.color.system_neutral2_600)
+                val disconnectedDot = sysColor(android.R.color.system_neutral2_300)
+                val activeFg = sysColor(android.R.color.system_neutral1_0)
+                val activeMuted = sysColor(android.R.color.system_accent1_100)
+                val dynamicCardBg = sysColor(android.R.color.system_neutral1_10)
+                val dynamicTileBg = sysColor(android.R.color.system_neutral2_50)
+                val dynamicActiveBg = sysColor(android.R.color.system_accent1_600)
+                val dynamicToggleOffBg = sysColor(android.R.color.system_neutral2_100)
                 WidgetPalette(
                     isDark = false,
-                    fg = sysColor(android.R.color.system_neutral1_900),
-                    muted = sysColor(android.R.color.system_neutral2_600),
-                    border = sysColor(android.R.color.system_neutral2_200),
+                    isThemeOverridden = isThemeOverridden,
+                    dynamicColorSignature = Objects.hash(
+                        fg,
+                        muted,
+                        disconnectedDot,
+                        activeFg,
+                        activeMuted,
+                        dynamicCardBg,
+                        dynamicTileBg,
+                        dynamicActiveBg,
+                        dynamicToggleOffBg,
+                    ),
+                    fg = fg,
+                    muted = muted,
                     connected = LIGHT_CONNECTED,
                     charging = LIGHT_CHARGING,
                     low = LIGHT_LOW,
-                    disconnectedDot = sysColor(android.R.color.system_neutral2_300),
-                    activeFg = sysColor(android.R.color.system_neutral1_0),
-                    activeMuted = sysColor(android.R.color.system_accent1_100),
-                    dynamicCardBg = sysColor(android.R.color.system_neutral1_10),
-                    dynamicTileBg = sysColor(android.R.color.system_neutral2_50),
-                    dynamicActiveBg = sysColor(android.R.color.system_accent1_600),
-                    dynamicToggleOffBg = sysColor(android.R.color.system_neutral2_100),
+                    disconnectedDot = disconnectedDot,
+                    activeFg = activeFg,
+                    activeMuted = activeMuted,
+                    dynamicCardBg = dynamicCardBg,
+                    dynamicTileBg = dynamicTileBg,
+                    dynamicActiveBg = dynamicActiveBg,
+                    dynamicToggleOffBg = dynamicToggleOffBg,
                 )
             }
         }
 
-        private fun forMonochrome(isDark: Boolean): WidgetPalette = if (isDark) {
+        private fun forMonochrome(isDark: Boolean, isThemeOverridden: Boolean): WidgetPalette = if (isDark) {
             WidgetPalette(
                 isDark = true,
+                isThemeOverridden = isThemeOverridden,
+                dynamicColorSignature = 0,
                 fg = DARK_FG,
                 muted = DARK_MUTED,
-                border = DARK_BORDER,
                 connected = DARK_CONNECTED,
                 charging = DARK_CHARGING,
                 low = DARK_LOW,
@@ -129,9 +178,10 @@ private data class WidgetPalette(
         } else {
             WidgetPalette(
                 isDark = false,
+                isThemeOverridden = isThemeOverridden,
+                dynamicColorSignature = 0,
                 fg = LIGHT_FG,
                 muted = LIGHT_MUTED,
-                border = LIGHT_BORDER,
                 connected = LIGHT_CONNECTED,
                 charging = LIGHT_CHARGING,
                 low = LIGHT_LOW,
@@ -144,6 +194,9 @@ private data class WidgetPalette(
 }
 
 object WidgetUpdater {
+    private val updateLock = Any()
+    private val renderCache = WidgetRenderCache()
+
     fun hasAnyWidgets(context: Context): Boolean {
         val manager = AppWidgetManager.getInstance(context) ?: return false
         val providers = arrayOf(
@@ -163,28 +216,94 @@ object WidgetUpdater {
         return false
     }
 
+    fun invalidateCache() {
+        renderCache.clear()
+    }
+
+    fun onWidgetsDeleted(widgetIds: IntArray) {
+        renderCache.evict(widgetIds)
+    }
+
     fun updateAll(context: Context) {
+        updateAllInternal(context, force = false, resetAdaptive = false)
+    }
+
+    fun forceUpdateAll(context: Context) {
+        renderCache.clear()
+        updateAllInternal(context, force = true, resetAdaptive = true)
+    }
+
+    private fun updateAllInternal(context: Context, force: Boolean, resetAdaptive: Boolean) {
         val appContext = context.applicationContext
         val container = DebudsApplication.container(appContext)
         val snapshot = container.controller.currentSnapshot()
-        val palette = WidgetPalette.resolve(appContext, container.store.isDarkTheme(appContext))
+        val palette = resolvePalette(appContext, container.store.loadThemeMode())
         val manager = AppWidgetManager.getInstance(appContext) ?: return
 
-        updateWidgetsForProvider(appContext, manager, CompactBatteryWidgetProvider::class.java) { options ->
-            val widthDp = resolveEffectiveWidthDp(appContext, options, defaultDp = 250)
-            buildCompactBatteryViews(appContext, snapshot, palette, widthDp)
-        }
-        updateWidgetsForProvider(appContext, manager, FullCompanionWidgetProvider::class.java) { options ->
-            val heightDp = resolveEffectiveHeightDp(appContext, options, defaultDp = 150)
-            buildFullCompanionViews(appContext, snapshot, palette, heightDp)
-        }
-        updateWidgetsForProvider(appContext, manager, SquareBatteryWidgetProvider::class.java) { options ->
-            val heightDp = resolveEffectiveHeightDp(appContext, options, defaultDp = 150)
-            buildSquareBatteryViews(appContext, snapshot, palette, heightDp)
-        }
-        updateWidgetsForProvider(appContext, manager, LowLatencyButtonWidgetProvider::class.java) { options ->
-            val widthDp = resolveEffectiveWidthDp(appContext, options, defaultDp = 110)
-            buildLowLatencyButtonViews(appContext, snapshot, palette, widthDp)
+        synchronized(updateLock) {
+            updateWidgetsForProvider(
+                appContext,
+                manager,
+                CompactBatteryWidgetProvider::class.java,
+            ) { id, options ->
+                updateCompactBatteryLocked(
+                    appContext,
+                    manager,
+                    id,
+                    options,
+                    snapshot,
+                    palette,
+                    force,
+                    resetAdaptive,
+                )
+            }
+            updateWidgetsForProvider(
+                appContext,
+                manager,
+                FullCompanionWidgetProvider::class.java,
+            ) { id, options ->
+                updateFullCompanionLocked(
+                    appContext,
+                    manager,
+                    id,
+                    options,
+                    snapshot,
+                    palette,
+                    force,
+                    resetAdaptive,
+                )
+            }
+            updateWidgetsForProvider(
+                appContext,
+                manager,
+                SquareBatteryWidgetProvider::class.java,
+            ) { id, options ->
+                updateSquareBatteryLocked(
+                    appContext,
+                    manager,
+                    id,
+                    options,
+                    snapshot,
+                    palette,
+                    force,
+                    resetAdaptive,
+                )
+            }
+            updateWidgetsForProvider(
+                appContext,
+                manager,
+                LowLatencyButtonWidgetProvider::class.java,
+            ) { id, options ->
+                updateLowLatencyButtonLocked(
+                    appContext,
+                    manager,
+                    id,
+                    options,
+                    snapshot,
+                    palette,
+                    force,
+                )
+            }
         }
     }
 
@@ -196,11 +315,20 @@ object WidgetUpdater {
     ) {
         val container = DebudsApplication.container(context.applicationContext)
         val snapshot = container.controller.currentSnapshot()
-        val palette = WidgetPalette.resolve(context, container.store.isDarkTheme(context))
+        val palette = resolvePalette(context, container.store.loadThemeMode())
         val resolvedOptions = options ?: manager.getAppWidgetOptions(widgetId)
-        val widthDp = resolveEffectiveWidthDp(context, resolvedOptions, defaultDp = 250)
-        val views = buildCompactBatteryViews(context, snapshot, palette, widthDp)
-        manager.updateAppWidget(widgetId, views)
+        synchronized(updateLock) {
+            updateCompactBatteryLocked(
+                context,
+                manager,
+                widgetId,
+                resolvedOptions,
+                snapshot,
+                palette,
+                force = true,
+                resetAdaptive = false,
+            )
+        }
     }
 
     fun updateFullCompanionWidget(
@@ -211,11 +339,20 @@ object WidgetUpdater {
     ) {
         val container = DebudsApplication.container(context.applicationContext)
         val snapshot = container.controller.currentSnapshot()
-        val palette = WidgetPalette.resolve(context, container.store.isDarkTheme(context))
+        val palette = resolvePalette(context, container.store.loadThemeMode())
         val resolvedOptions = options ?: manager.getAppWidgetOptions(widgetId)
-        val heightDp = resolveEffectiveHeightDp(context, resolvedOptions, defaultDp = 150)
-        val views = buildFullCompanionViews(context, snapshot, palette, heightDp)
-        manager.updateAppWidget(widgetId, views)
+        synchronized(updateLock) {
+            updateFullCompanionLocked(
+                context,
+                manager,
+                widgetId,
+                resolvedOptions,
+                snapshot,
+                palette,
+                force = true,
+                resetAdaptive = false,
+            )
+        }
     }
 
     fun updateSquareBatteryWidget(
@@ -226,11 +363,20 @@ object WidgetUpdater {
     ) {
         val container = DebudsApplication.container(context.applicationContext)
         val snapshot = container.controller.currentSnapshot()
-        val palette = WidgetPalette.resolve(context, container.store.isDarkTheme(context))
+        val palette = resolvePalette(context, container.store.loadThemeMode())
         val resolvedOptions = options ?: manager.getAppWidgetOptions(widgetId)
-        val heightDp = resolveEffectiveHeightDp(context, resolvedOptions, defaultDp = 150)
-        val views = buildSquareBatteryViews(context, snapshot, palette, heightDp)
-        manager.updateAppWidget(widgetId, views)
+        synchronized(updateLock) {
+            updateSquareBatteryLocked(
+                context,
+                manager,
+                widgetId,
+                resolvedOptions,
+                snapshot,
+                palette,
+                force = true,
+                resetAdaptive = false,
+            )
+        }
     }
 
     fun updateLowLatencyButtonWidget(
@@ -241,23 +387,223 @@ object WidgetUpdater {
     ) {
         val container = DebudsApplication.container(context.applicationContext)
         val snapshot = container.controller.currentSnapshot()
-        val palette = WidgetPalette.resolve(context, container.store.isDarkTheme(context))
+        val palette = resolvePalette(context, container.store.loadThemeMode())
         val resolvedOptions = options ?: manager.getAppWidgetOptions(widgetId)
-        val widthDp = resolveEffectiveWidthDp(context, resolvedOptions, defaultDp = 110)
-        val views = buildLowLatencyButtonViews(context, snapshot, palette, widthDp)
-        manager.updateAppWidget(widgetId, views)
+        synchronized(updateLock) {
+            updateLowLatencyButtonLocked(
+                context,
+                manager,
+                widgetId,
+                resolvedOptions,
+                snapshot,
+                palette,
+                force = true,
+            )
+        }
     }
 
     private fun updateWidgetsForProvider(
         context: Context,
         manager: AppWidgetManager,
         providerClass: Class<*>,
-        buildViews: (Bundle) -> RemoteViews,
+        updateOne: (Int, Bundle?) -> Unit,
     ) {
         val ids = manager.getAppWidgetIds(ComponentName(context, providerClass))
         for (id in ids) {
-            manager.updateAppWidget(id, buildViews(manager.getAppWidgetOptions(id)))
+            updateOne(id, manager.getAppWidgetOptions(id))
         }
+    }
+
+    private fun resolvePalette(context: Context, themeMode: ThemeMode): WidgetPalette {
+        val systemNight =
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+        val resolvedDark = EpochPolicy.resolveIsDarkTheme(themeMode, systemNight)
+        val isThemeOverridden = isWidgetThemeOverridden(themeMode)
+        return WidgetPalette.resolve(context, resolvedDark, isThemeOverridden)
+    }
+
+    private fun updateCompactBatteryLocked(
+        context: Context,
+        manager: AppWidgetManager,
+        widgetId: Int,
+        options: Bundle?,
+        snapshot: DeviceSnapshot,
+        palette: WidgetPalette,
+        force: Boolean,
+        resetAdaptive: Boolean,
+    ) {
+        updateResponsiveWidgetLocked(
+            manager = manager,
+            widgetId = widgetId,
+            widgetKind = WidgetKind.COMPACT_BATTERY,
+            options = options,
+            snapshot = snapshot,
+            palette = palette,
+            force = force,
+            selectForSize = { size -> WidgetLayoutSelector.selectCompactBattery(size.width.roundToInt()) },
+            selectFallback = {
+                val widthDp = resolveEffectiveWidthDp(context, options, defaultDp = 250)
+                WidgetLayoutSelector.selectCompactBattery(widthDp)
+            },
+            buildForVariant = { variant ->
+                buildCompactBatteryViews(context, snapshot, palette, variant, resetAdaptive)
+            },
+        )
+    }
+
+    private fun updateFullCompanionLocked(
+        context: Context,
+        manager: AppWidgetManager,
+        widgetId: Int,
+        options: Bundle?,
+        snapshot: DeviceSnapshot,
+        palette: WidgetPalette,
+        force: Boolean,
+        resetAdaptive: Boolean,
+    ) {
+        updateResponsiveWidgetLocked(
+            manager = manager,
+            widgetId = widgetId,
+            widgetKind = WidgetKind.FULL_COMPANION,
+            options = options,
+            snapshot = snapshot,
+            palette = palette,
+            force = force,
+            selectForSize = { size -> WidgetLayoutSelector.selectFullCompanion(size.height.roundToInt()) },
+            selectFallback = {
+                val heightDp = resolveEffectiveHeightDp(context, options, defaultDp = 160)
+                WidgetLayoutSelector.selectFullCompanion(heightDp)
+            },
+            buildForVariant = { variant ->
+                buildFullCompanionViews(context, snapshot, palette, variant, resetAdaptive)
+            },
+        )
+    }
+
+    private fun updateSquareBatteryLocked(
+        context: Context,
+        manager: AppWidgetManager,
+        widgetId: Int,
+        options: Bundle?,
+        snapshot: DeviceSnapshot,
+        palette: WidgetPalette,
+        force: Boolean,
+        resetAdaptive: Boolean,
+    ) {
+        updateResponsiveWidgetLocked(
+            manager = manager,
+            widgetId = widgetId,
+            widgetKind = WidgetKind.SQUARE_BATTERY,
+            options = options,
+            snapshot = snapshot,
+            palette = palette,
+            force = force,
+            selectForSize = { size ->
+                WidgetLayoutSelector.selectSquareBattery(size.width.roundToInt(), size.height.roundToInt())
+            },
+            selectFallback = {
+                val widthDp = resolveEffectiveWidthDp(context, options, defaultDp = 150)
+                val heightDp = resolveEffectiveHeightDp(context, options, defaultDp = 155)
+                WidgetLayoutSelector.selectSquareBattery(widthDp, heightDp)
+            },
+            buildForVariant = { variant ->
+                buildSquareBatteryViews(context, snapshot, palette, variant, resetAdaptive)
+            },
+        )
+    }
+
+    private fun updateLowLatencyButtonLocked(
+        context: Context,
+        manager: AppWidgetManager,
+        widgetId: Int,
+        options: Bundle?,
+        snapshot: DeviceSnapshot,
+        palette: WidgetPalette,
+        force: Boolean,
+    ) {
+        updateResponsiveWidgetLocked(
+            manager = manager,
+            widgetId = widgetId,
+            widgetKind = WidgetKind.LOW_LATENCY_BUTTON,
+            options = options,
+            snapshot = snapshot,
+            palette = palette,
+            force = force,
+            selectForSize = { size -> WidgetLayoutSelector.selectLowLatencyButton(size.width.roundToInt()) },
+            selectFallback = {
+                val widthDp = resolveEffectiveWidthDp(context, options, defaultDp = 110)
+                WidgetLayoutSelector.selectLowLatencyButton(widthDp)
+            },
+            buildForVariant = { variant ->
+                buildLowLatencyButtonViews(context, snapshot, palette, variant)
+            },
+        )
+    }
+
+    private fun <V : Enum<V>> updateResponsiveWidgetLocked(
+        manager: AppWidgetManager,
+        widgetId: Int,
+        widgetKind: WidgetKind,
+        options: Bundle?,
+        snapshot: DeviceSnapshot,
+        palette: WidgetPalette,
+        force: Boolean,
+        selectForSize: (SizeF) -> V,
+        selectFallback: () -> V,
+        buildForVariant: (V) -> RemoteViews,
+    ) {
+        val sizes = extractAppWidgetSizes(options)
+        val layoutSignature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && sizes.isNotEmpty()) {
+            if (sizes.size > 1) {
+                sizes.joinToString("|") { size ->
+                    "${size.width.roundToInt()}x${size.height.roundToInt()}:${selectForSize(size).name}"
+                }
+            } else {
+                selectForSize(sizes[0]).name
+            }
+        } else {
+            selectFallback().name
+        }
+
+        val renderKey = WidgetRenderKey.fromSnapshot(
+            widgetKind = widgetKind,
+            layoutSignature = layoutSignature,
+            isDark = palette.isDark,
+            isThemeOverridden = palette.isThemeOverridden,
+            dynamicColorSignature = palette.dynamicColorSignature,
+            snapshot = snapshot,
+        )
+
+        if (!force && renderCache.matches(widgetId, renderKey)) {
+            return
+        }
+
+        val views = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && sizes.isNotEmpty()) {
+            if (sizes.size > 1) {
+                RemoteViews(sizes.associateWith { size -> buildForVariant(selectForSize(size)) })
+            } else {
+                buildForVariant(selectForSize(sizes[0]))
+            }
+        } else {
+            buildForVariant(selectFallback())
+        }
+
+        manager.updateAppWidget(widgetId, views)
+        renderCache.record(widgetId, renderKey)
+    }
+
+    private fun extractAppWidgetSizes(options: Bundle?): List<SizeF> {
+        if (options == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return emptyList()
+        }
+        val sizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            options.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, SizeF::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+        }
+        return sizes.orEmpty().filter { it.width > 0f && it.height > 0f }
     }
 
     private fun resolveEffectiveWidthDp(context: Context, options: Bundle?, defaultDp: Int): Int {
@@ -290,7 +636,37 @@ object WidgetUpdater {
         return if (resolved > 0) resolved else defaultDp
     }
 
-    private fun applyBackground(views: RemoteViews, viewId: Int, bgRes: Int, dynamicTint: Int?) {
+    private fun applyBackground(
+        views: RemoteViews,
+        viewId: Int,
+        bgRes: Int,
+        dynamicTint: Int?,
+        palette: WidgetPalette,
+        isDefaultAdaptive: Boolean,
+        adaptiveRes: Int? = null,
+        resetAdaptive: Boolean = false,
+    ) {
+        if (!palette.isThemeOverridden && isDefaultAdaptive) {
+            if (!resetAdaptive) {
+                // Native XML adaptive drawable already matches system night mode + Material You.
+                return
+            }
+            if (adaptiveRes != null) {
+                views.setInt(viewId, "setBackgroundResource", adaptiveRes)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    views.setColorStateList(viewId, "setBackgroundTintList", null)
+                }
+            }
+            return
+        }
+        if (!palette.isThemeOverridden && adaptiveRes != null) {
+            // State-switched view returning to its adaptive inactive background; clear active tint.
+            views.setInt(viewId, "setBackgroundResource", adaptiveRes)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                views.setColorStateList(viewId, "setBackgroundTintList", null)
+            }
+            return
+        }
         views.setInt(viewId, "setBackgroundResource", bgRes)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dynamicTint != null) {
             views.setColorStateList(viewId, "setBackgroundTintList", ColorStateList.valueOf(dynamicTint))
@@ -301,14 +677,24 @@ object WidgetUpdater {
         context: Context,
         snapshot: DeviceSnapshot,
         palette: WidgetPalette,
-        widthDp: Int,
+        layoutVariant: CompactBatteryLayout,
+        resetAdaptive: Boolean,
     ): RemoteViews {
-        val layoutRes = when (WidgetLayoutSelector.selectCompactBattery(widthDp)) {
+        val layoutRes = when (layoutVariant) {
             CompactBatteryLayout.WIDE -> R.layout.widget_compact_battery_wide
             CompactBatteryLayout.NARROW -> R.layout.widget_compact_battery_narrow
         }
         val views = RemoteViews(context.packageName, layoutRes)
-        applyBackground(views, R.id.widget_root, palette.pillBgRes, palette.dynamicCardBg)
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_root,
+            bgRes = palette.pillBgRes,
+            dynamicTint = palette.dynamicCardBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_pill,
+            resetAdaptive = resetAdaptive,
+        )
         views.setInt(R.id.widget_status_dot, "setColorFilter", statusDotColor(snapshot, palette))
 
         views.setTextColor(R.id.widget_left_label, palette.muted)
@@ -327,9 +713,9 @@ object WidgetUpdater {
         context: Context,
         snapshot: DeviceSnapshot,
         palette: WidgetPalette,
-        heightDp: Int,
+        layoutVariant: FullCompanionLayout,
+        resetAdaptive: Boolean,
     ): RemoteViews {
-        val layoutVariant = WidgetLayoutSelector.selectFullCompanion(heightDp)
         val isCompact = layoutVariant == FullCompanionLayout.COMPACT
         val layoutRes = when (layoutVariant) {
             FullCompanionLayout.COMPACT -> R.layout.widget_full_companion_compact
@@ -337,11 +723,46 @@ object WidgetUpdater {
             FullCompanionLayout.NORMAL -> R.layout.widget_full_companion
         }
         val views = RemoteViews(context.packageName, layoutRes)
-        applyBackground(views, R.id.widget_root, palette.cardBgRes, palette.dynamicCardBg)
-        applyBackground(views, R.id.widget_left_tile, palette.tileBgRes, palette.dynamicTileBg)
-        applyBackground(views, R.id.widget_right_tile, palette.tileBgRes, palette.dynamicTileBg)
-        applyBackground(views, R.id.widget_case_tile, palette.tileBgRes, palette.dynamicTileBg)
-        views.setInt(R.id.widget_divider, "setBackgroundColor", palette.border)
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_root,
+            bgRes = palette.cardBgRes,
+            dynamicTint = palette.dynamicCardBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_card,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_left_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_right_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_case_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
 
         views.setInt(R.id.widget_status_dot, "setColorFilter", statusDotColor(snapshot, palette))
         if (!isCompact) {
@@ -379,10 +800,25 @@ object WidgetUpdater {
         views.setTextViewText(R.id.widget_ll_toggle, toggleLabel)
 
         if (isEnabled && !isPending) {
-            applyBackground(views, R.id.widget_ll_toggle, palette.toggleOnRes, palette.dynamicActiveBg)
+            applyBackground(
+                views = views,
+                viewId = R.id.widget_ll_toggle,
+                bgRes = palette.toggleOnRes,
+                dynamicTint = palette.dynamicActiveBg,
+                palette = palette,
+                isDefaultAdaptive = false,
+            )
             views.setTextColor(R.id.widget_ll_toggle, palette.activeFg)
         } else {
-            applyBackground(views, R.id.widget_ll_toggle, palette.toggleOffRes, palette.dynamicToggleOffBg)
+            applyBackground(
+                views = views,
+                viewId = R.id.widget_ll_toggle,
+                bgRes = palette.toggleOffRes,
+                dynamicTint = palette.dynamicToggleOffBg,
+                palette = palette,
+                isDefaultAdaptive = false,
+                adaptiveRes = R.drawable.widget_toggle_off,
+            )
             views.setTextColor(
                 R.id.widget_ll_toggle,
                 if (isConnected) palette.fg else palette.muted,
@@ -408,24 +844,75 @@ object WidgetUpdater {
         context: Context,
         snapshot: DeviceSnapshot,
         palette: WidgetPalette,
-        heightDp: Int,
+        layoutVariant: SquareBatteryLayout,
+        resetAdaptive: Boolean,
     ): RemoteViews {
-        val layoutVariant = WidgetLayoutSelector.selectSquareBattery(heightDp)
-        val isCompact = layoutVariant == SquareBatteryLayout.COMPACT
-        val layoutRes = when (layoutVariant) {
-            SquareBatteryLayout.COMPACT -> R.layout.widget_square_battery_compact
-            SquareBatteryLayout.NORMAL -> R.layout.widget_square_battery
+        val isCompact = layoutVariant != SquareBatteryLayout.NORMAL
+        val layoutRes = if (isCompact) {
+            R.layout.widget_square_battery_compact
+        } else {
+            R.layout.widget_square_battery
         }
         val views = RemoteViews(context.packageName, layoutRes)
-        applyBackground(views, R.id.widget_root, palette.cardBgRes, palette.dynamicCardBg)
-        applyBackground(views, R.id.widget_left_tile, palette.tileBgRes, palette.dynamicTileBg)
-        applyBackground(views, R.id.widget_right_tile, palette.tileBgRes, palette.dynamicTileBg)
-        applyBackground(views, R.id.widget_case_tile, palette.tileBgRes, palette.dynamicTileBg)
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_root,
+            bgRes = palette.cardBgRes,
+            dynamicTint = palette.dynamicCardBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_card,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_left_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_right_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
+        applyBackground(
+            views = views,
+            viewId = R.id.widget_case_tile,
+            bgRes = palette.tileBgRes,
+            dynamicTint = palette.dynamicTileBg,
+            palette = palette,
+            isDefaultAdaptive = true,
+            adaptiveRes = R.drawable.widget_bg_tile,
+            resetAdaptive = resetAdaptive,
+        )
 
         views.setInt(R.id.widget_status_dot, "setColorFilter", statusDotColor(snapshot, palette))
         if (!isCompact) {
             views.setTextViewText(R.id.widget_status_text, statusLabel(snapshot))
             views.setTextColor(R.id.widget_status_text, palette.muted)
+        } else {
+            val useShortLabels = layoutVariant == SquareBatteryLayout.COMPACT_NARROW
+            views.setTextViewText(
+                R.id.widget_left_label,
+                context.getString(if (useShortLabels) R.string.widget_left_short else R.string.widget_left_label),
+            )
+            views.setTextViewText(
+                R.id.widget_case_label,
+                context.getString(if (useShortLabels) R.string.widget_case_short else R.string.widget_case_label),
+            )
+            views.setTextViewText(
+                R.id.widget_right_label,
+                context.getString(if (useShortLabels) R.string.widget_right_short else R.string.widget_right_label),
+            )
         }
 
         views.setTextColor(R.id.widget_left_label, palette.muted)
@@ -451,9 +938,8 @@ object WidgetUpdater {
         context: Context,
         snapshot: DeviceSnapshot,
         palette: WidgetPalette,
-        widthDp: Int,
+        layoutVariant: LowLatencyButtonLayout,
     ): RemoteViews {
-        val layoutVariant = WidgetLayoutSelector.selectLowLatencyButton(widthDp)
         val isWide = layoutVariant == LowLatencyButtonLayout.WIDE
         val layoutRes = when (layoutVariant) {
             LowLatencyButtonLayout.WIDE -> R.layout.widget_low_latency_wide
@@ -466,7 +952,14 @@ object WidgetUpdater {
         val isActive = isConnected && snapshot.lowLatency.enabled == true
 
         if (isActive) {
-            applyBackground(views, R.id.widget_root, palette.activeBgRes, palette.dynamicActiveBg)
+            applyBackground(
+                views = views,
+                viewId = R.id.widget_root,
+                bgRes = palette.activeBgRes,
+                dynamicTint = palette.dynamicActiveBg,
+                palette = palette,
+                isDefaultAdaptive = false,
+            )
             views.setInt(R.id.widget_ll_icon, "setColorFilter", palette.activeFg)
             if (isWide) {
                 views.setTextColor(R.id.widget_ll_title, palette.activeFg)
@@ -474,10 +967,13 @@ object WidgetUpdater {
             views.setTextColor(R.id.widget_ll_state, palette.activeMuted)
         } else {
             applyBackground(
-                views,
-                R.id.widget_root,
-                if (isWide) palette.pillBgRes else palette.cardBgRes,
-                palette.dynamicCardBg,
+                views = views,
+                viewId = R.id.widget_root,
+                bgRes = if (isWide) palette.pillBgRes else palette.cardBgRes,
+                dynamicTint = palette.dynamicCardBg,
+                palette = palette,
+                isDefaultAdaptive = false,
+                adaptiveRes = if (isWide) R.drawable.widget_bg_pill else R.drawable.widget_bg_card,
             )
             val iconTint = if (isConnected) palette.fg else palette.muted
             views.setInt(R.id.widget_ll_icon, "setColorFilter", iconTint)

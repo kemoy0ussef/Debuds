@@ -19,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ky598.debuds.background.LiveCompanionService
 import com.ky598.debuds.protocol.EpochPolicy
 import com.ky598.debuds.ui.DebudsScreen
 import com.ky598.debuds.ui.DebudsViewModel
@@ -30,13 +31,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private val viewModel: DebudsViewModel by viewModels {
-        DebudsViewModel.factory(appContainer.controller)
+        DebudsViewModel.factory(appContainer.controller, applicationContext)
     }
 
     private val bluetoothPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {
         viewModel.onBluetoothPermissionResult()
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.onToggleLiveCompanion(true)
+        } else {
+            viewModel.onNotificationPermissionDenied()
+        }
     }
 
     private val batteryOptimizationLauncher = registerForActivityResult(
@@ -75,6 +86,7 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     onToggleLowLatency = viewModel::onToggleLowLatency,
                     onToggleAutoLowLatency = viewModel::onToggleAutoLowLatency,
+                    onToggleLiveCompanion = ::handleToggleLiveCompanion,
                     onRequestBackgroundAccess = ::requestBatteryOptimizationExemption,
                     onSelectTheme = viewModel::onSelectTheme,
                     onRetryConnection = viewModel::onRetryConnection,
@@ -93,6 +105,17 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         appContainer.controller.setForegroundActive(false)
+    }
+
+    private fun handleToggleLiveCompanion(enabled: Boolean) {
+        if (enabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !LiveCompanionService.hasNotificationPermission(this)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        viewModel.onToggleLiveCompanion(enabled)
     }
 
     private fun requestBluetoothPermission() {

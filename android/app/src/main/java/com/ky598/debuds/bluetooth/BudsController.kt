@@ -58,6 +58,8 @@ private const val HANDSHAKE_FALLBACK_DELAY_MS = 1000L
 private const val INITIAL_TELEMETRY_TIMEOUT_MS = 1800L
 private const val LOW_LATENCY_ACK_TIMEOUT_MS = 2200L
 private const val TELEMETRY_POLL_INTERVAL_MS = 5000L
+private const val TELEMETRY_POLL_SCREEN_OFF_INTERVAL_MS = 15_000L
+private const val RFCOMM_CLOSE_COOLDOWN_MS = 180L
 private const val FOREGROUND_IDLE_RECHECK_MS = 3500L
 private const val WAKE_LOCK_TIMEOUT_MS = 15_000L
 private const val LIVE_CASE_PERSIST_INTERVAL_MS = 60_000L
@@ -87,6 +89,9 @@ class BudsController(
     private val _autoLowLatency = MutableStateFlow(store.getAutoLowLatency())
     val autoLowLatency: StateFlow<Boolean> = _autoLowLatency.asStateFlow()
 
+    private val _liveCompanion = MutableStateFlow(store.getLiveCompanion())
+    val liveCompanion: StateFlow<Boolean> = _liveCompanion.asStateFlow()
+
     private val _themeMode = MutableStateFlow(store.loadThemeMode())
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
@@ -103,7 +108,8 @@ class BudsController(
     private var epoch: EpochState = store.loadEpochState()
 
     private val counter = AtomicInteger(0x90)
-    private val foregroundActive = AtomicBoolean(false)
+    private val uiForegroundActive = AtomicBoolean(false)
+    private val liveServiceActive = AtomicBoolean(false)
     private val foregroundLoopRunning = AtomicBoolean(false)
     private val foregroundWakeSignal = Object()
 
@@ -120,6 +126,9 @@ class BudsController(
 
     @Volatile
     private var lastTelemetryAtMs: Long = 0L
+
+    @Volatile
+    private var lastRfcommCloseElapsedMs: Long = 0L
 
     private val proxyBindLock = Object()
     private val a2dpProxy = AtomicReference<BluetoothA2dp?>(null)
@@ -186,6 +195,19 @@ class BudsController(
         return enabled
     }
 
+    fun getLiveCompanion(): Boolean = _liveCompanion.value
+
+    fun setLiveCompanion(enabled: Boolean): Boolean {
+        store.setLiveCompanion(enabled)
+        _liveCompanion.value = enabled
+        return enabled
+    }
+
+    fun isLiveServiceActive(): Boolean = liveServiceActive.get()
+
+    private fun isLiveSessionWanted(): Boolean =
+        uiForegroundActive.get() || liveServiceActive.get()
+
     fun setThemeMode(mode: ThemeMode) {
         store.saveThemeMode(mode)
         _themeMode.value = mode
@@ -211,38 +233,60 @@ class BudsController(
     }
 
     fun setForegroundActive(active: Boolean) {
-        val changed = foregroundActive.getAndSet(active) != active
+        val changed = uiForegroundActive.getAndSet(active) != active
         if (active) {
             ensureProfileProxies()
             reconcileWithLiveBluetoothAsync()
             startForegroundLoopIfNeeded()
             wakeForegroundLoop()
         } else if (changed) {
-            // Close the live foreground socket quietly while preserving the persisted connection epoch
-            // so widgets and Quick Settings stay accurate while the earbuds remain connected.
-            closeForegroundSocketsOnly()
-            synchronized(stateLock) {
-                val current = _snapshot.value
-                if (current.status == ConnectionStatus.CONNECTING) {
-                    if (epoch.connected) {
-                        updateSnapshotLocked(
-                            current.copy(
-                                status = ConnectionStatus.DISCONNECTED,
-                                reason = DisconnectedReason.WAITING,
-                            ),
-                        )
-                    } else {
-                        markDisconnectedLocked(DisconnectedReason.WAITING)
-                    }
-                }
+            if (!isLiveSessionWanted()) {
+                // Close the live foreground socket quietly while preserving the persisted connection
+                // epoch so widgets and Quick Settings stay accurate while the earbuds remain connected.
+                closeForegroundSocketsOnly()
+                clearTransientConnectingState()
             }
             wakeForegroundLoop()
         }
     }
 
+    fun setLiveServiceActive(active: Boolean) {
+        val changed = liveServiceActive.getAndSet(active) != active
+        if (active) {
+            ensureProfileProxies()
+            reconcileWithLiveBluetoothAsync()
+            startForegroundLoopIfNeeded()
+            wakeForegroundLoop()
+        } else if (changed) {
+            if (!isLiveSessionWanted()) {
+                closeForegroundSocketsOnly()
+                clearTransientConnectingState()
+            }
+            wakeForegroundLoop()
+        }
+    }
+
+    private fun clearTransientConnectingState() {
+        synchronized(stateLock) {
+            val current = _snapshot.value
+            if (current.status == ConnectionStatus.CONNECTING) {
+                if (epoch.connected) {
+                    updateSnapshotLocked(
+                        current.copy(
+                            status = ConnectionStatus.DISCONNECTED,
+                            reason = DisconnectedReason.WAITING,
+                        ),
+                    )
+                } else {
+                    markDisconnectedLocked(DisconnectedReason.WAITING)
+                }
+            }
+        }
+    }
+
     fun retryConnection() {
         ensureProfileProxies()
-        if (foregroundActive.get()) {
+        if (isLiveSessionWanted()) {
             startForegroundLoopIfNeeded()
             wakeForegroundLoop()
         } else {
@@ -255,7 +299,7 @@ class BudsController(
     fun onPermissionUpdated() {
         ensureProfileProxies()
         reconcileWithLiveBluetooth()
-        if (foregroundActive.get()) {
+        if (isLiveSessionWanted()) {
             startForegroundLoopIfNeeded()
             wakeForegroundLoop()
         }
@@ -292,7 +336,7 @@ class BudsController(
                 store.saveEpochState(epoch)
             }
             val current = _snapshot.value
-            if (current.status == ConnectionStatus.CONNECTING && !foregroundActive.get()) {
+            if (current.status == ConnectionStatus.CONNECTING && !isLiveSessionWanted()) {
                 updateSnapshotLocked(
                     current.copy(
                         status = ConnectionStatus.DISCONNECTED,
@@ -451,7 +495,7 @@ class BudsController(
             return BackgroundConnectResult.NOT_CONNECTED
         }
 
-        if (foregroundActive.get()) {
+        if (isLiveSessionWanted()) {
             wakeForegroundLoop()
             return BackgroundConnectResult.CONFIRMED
         }
@@ -491,7 +535,10 @@ class BudsController(
     }
 
     @SuppressLint("MissingPermission")
-    fun refreshBatteryInBackground(maxBudgetMs: Long = 6000L): Boolean {
+    fun refreshBatteryInBackground(
+        maxBudgetMs: Long = 6000L,
+        minStaleMs: Long = 0L,
+    ): Boolean {
         if (!store.isUserUnlocked() || !hasBluetoothPermission()) {
             return false
         }
@@ -506,7 +553,14 @@ class BudsController(
             markDisconnected(DisconnectedReason.WAITING)
             return false
         }
-        if (foregroundActive.get()) {
+        val liveSocket = activeForegroundSocket.get()
+        if (liveSocket != null && liveSocket.isConnected) {
+            if (!writeToSocket(liveSocket, RedmiBudsProtocol.BATTERY_REQUEST, fgWriteLock)) {
+                wakeForegroundLoop()
+            }
+            return true
+        }
+        if (isLiveSessionWanted()) {
             wakeForegroundLoop()
             return true
         }
@@ -519,6 +573,7 @@ class BudsController(
             explicitLowLatency = null,
             applyAutoLowLatency = shouldAuto,
             isManualToggle = false,
+            minStaleMs = minStaleMs,
         ).isSuccess
     }
 
@@ -543,7 +598,7 @@ class BudsController(
                     runForegroundLoop()
                 } finally {
                     foregroundLoopRunning.set(false)
-                    if (foregroundActive.get()) {
+                    if (isLiveSessionWanted()) {
                         startForegroundLoopIfNeeded()
                     }
                 }
@@ -565,7 +620,7 @@ class BudsController(
 
     @SuppressLint("MissingPermission")
     private fun runForegroundLoop() {
-        while (foregroundActive.get()) {
+        while (isLiveSessionWanted()) {
             if (!hasBluetoothPermission()) {
                 markDisconnected(DisconnectedReason.PERMISSION_REQUIRED)
                 waitForegroundLoop(FOREGROUND_IDLE_RECHECK_MS)
@@ -618,13 +673,14 @@ class BudsController(
             var connectedInRound = false
 
             for (strategy in strategies) {
-                if (!foregroundActive.get()) {
+                if (!isLiveSessionWanted()) {
                     break
                 }
                 val sessionSetup = synchronized(rfcommLock) {
-                    if (!foregroundActive.get()) {
+                    if (!isLiveSessionWanted()) {
                         return@synchronized null
                     }
+                    awaitRfcommCloseCooldown()
                     val socket = openRfcommSocket(
                         device = target,
                         strategy = strategy,
@@ -634,7 +690,7 @@ class BudsController(
                     val decoder = RedmiBudsProtocol.FrameDecoder()
                     val handshake = performHandshakeBlocking(socket, decoder, HANDSHAKE_TIMEOUT_MS)
                     if (!handshake.ready) {
-                        runCatching { socket.close() }
+                        closeSocketQuietly(socket)
                         return@synchronized null
                     }
                     store.savePreferredStrategy(strategy)
@@ -649,12 +705,12 @@ class BudsController(
                     runForegroundActiveSession(socket, decoder, initialReading)
                 } finally {
                     activeForegroundSocket.compareAndSet(socket, null)
-                    runCatching { socket.close() }
+                    closeSocketQuietly(socket)
                 }
                 break
             }
 
-            if (!foregroundActive.get()) {
+            if (!isLiveSessionWanted()) {
                 break
             }
 
@@ -686,7 +742,7 @@ class BudsController(
             val buf = ByteArray(1024)
             try {
                 val input = socket.inputStream
-                while (sessionAlive.get() && foregroundActive.get()) {
+                while (sessionAlive.get() && isLiveSessionWanted()) {
                     val read = input.read(buf)
                     if (read < 0) {
                         break
@@ -756,7 +812,7 @@ class BudsController(
             if (writeToSocket(socket, RedmiBudsProtocol.BATTERY_REQUEST, fgWriteLock)) {
                 val deadline = SystemClock.uptimeMillis() + INITIAL_TELEMETRY_TIMEOUT_MS
                 synchronized(initialTelemetryLock) {
-                    while (!initialTelemetryReceived && sessionAlive.get() && foregroundActive.get()) {
+                    while (!initialTelemetryReceived && sessionAlive.get() && isLiveSessionWanted()) {
                         val remaining = deadline - SystemClock.uptimeMillis()
                         if (remaining <= 0L) {
                             break
@@ -765,7 +821,7 @@ class BudsController(
                     }
                 }
             }
-            if (sessionAlive.get() && foregroundActive.get()) {
+            if (sessionAlive.get() && isLiveSessionWanted()) {
                 synchronized(stateLock) {
                     val current = _snapshot.value
                     if (current.status != ConnectionStatus.CONNECTED) {
@@ -787,9 +843,9 @@ class BudsController(
             applyAutoLowLatencyOnForegroundSocket(socket, sessionAlive)
         }
 
-        while (sessionAlive.get() && foregroundActive.get()) {
-            waitForegroundLoop(TELEMETRY_POLL_INTERVAL_MS)
-            if (!sessionAlive.get() || !foregroundActive.get()) {
+        while (sessionAlive.get() && isLiveSessionWanted()) {
+            waitForegroundLoop(currentPollIntervalMs())
+            if (!sessionAlive.get() || !isLiveSessionWanted()) {
                 break
             }
             if (pendingAckCounter >= 0) {
@@ -805,8 +861,21 @@ class BudsController(
         }
 
         sessionAlive.set(false)
-        runCatching { socket.close() }
+        closeSocketQuietly(socket)
         runCatching { reader.join(300L) }
+    }
+
+    private fun currentPollIntervalMs(): Long {
+        if (uiForegroundActive.get()) {
+            return TELEMETRY_POLL_INTERVAL_MS
+        }
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val interactive = pm?.isInteractive != false
+        return if (interactive) {
+            TELEMETRY_POLL_INTERVAL_MS
+        } else {
+            TELEMETRY_POLL_SCREEN_OFF_INTERVAL_MS
+        }
     }
 
     private fun applyAutoLowLatencyOnForegroundSocket(
@@ -945,12 +1014,23 @@ class BudsController(
         explicitLowLatency: Boolean?,
         applyAutoLowLatency: Boolean,
         isManualToggle: Boolean,
+        minStaleMs: Long = 0L,
     ): Result<DeviceSnapshot> {
         val wakeLock = acquirePartialWakeLock()
         val deadline = SystemClock.uptimeMillis() + maxBudgetMs
 
         try {
             synchronized(rfcommLock) {
+                if (minStaleMs > 0L && !isTelemetryStale(minStaleMs)) {
+                    return Result.success(_snapshot.value)
+                }
+                if (!isManualToggle && explicitLowLatency == null) {
+                    val liveSocket = activeForegroundSocket.get()
+                    if (liveSocket != null && liveSocket.isConnected) {
+                        writeToSocket(liveSocket, RedmiBudsProtocol.BATTERY_REQUEST, fgWriteLock)
+                        return Result.success(_snapshot.value)
+                    }
+                }
                 val strategies = orderedStrategies(target)
                 var lastError: Throwable = IOException("Unable to reach earbuds")
 
@@ -960,7 +1040,13 @@ class BudsController(
                         break
                     }
 
-                    val connectTimeout = minOf(BG_CONNECT_TIMEOUT_MS, remaining - 400L)
+                    awaitRfcommCloseCooldown()
+                    val remainingAfterCooldown = deadline - SystemClock.uptimeMillis()
+                    if (remainingAfterCooldown < 700L) {
+                        break
+                    }
+
+                    val connectTimeout = minOf(BG_CONNECT_TIMEOUT_MS, remainingAfterCooldown - 400L)
                     val socket = openRfcommSocket(
                         device = target,
                         strategy = strategy,
@@ -1074,7 +1160,7 @@ class BudsController(
                     } catch (ex: Exception) {
                         lastError = ex
                     } finally {
-                        runCatching { socket.close() }
+                        closeSocketQuietly(socket)
                     }
                 }
 
@@ -1126,7 +1212,7 @@ class BudsController(
         }, HANDSHAKE_FALLBACK_DELAY_MS, TimeUnit.MILLISECONDS)
 
         val closeWatchdog: ScheduledFuture<*> = watchdogExecutor.schedule({
-            runCatching { socket.close() }
+            closeSocketQuietly(socket)
         }, timeoutMs, TimeUnit.MILLISECONDS)
 
         try {
@@ -1173,7 +1259,7 @@ class BudsController(
 
         val deadlineMs = SystemClock.uptimeMillis() + timeoutMs
         val closeWatchdog: ScheduledFuture<*> = watchdogExecutor.schedule({
-            runCatching { socket.close() }
+            closeSocketQuietly(socket)
         }, timeoutMs, TimeUnit.MILLISECONDS)
 
         try {
@@ -1216,7 +1302,7 @@ class BudsController(
 
         val deadlineMs = SystemClock.uptimeMillis() + timeoutMs
         val closeWatchdog: ScheduledFuture<*> = watchdogExecutor.schedule({
-            runCatching { socket.close() }
+            closeSocketQuietly(socket)
         }, timeoutMs, TimeUnit.MILLISECONDS)
 
         try {
@@ -1266,7 +1352,7 @@ class BudsController(
                 if (trackAsForeground) {
                     activeForegroundConnectingSocket.compareAndSet(socket, null)
                 }
-                runCatching { socket.close() }
+                closeSocketQuietly(socket)
             }
         }, timeoutMs, TimeUnit.MILLISECONDS)
 
@@ -1285,9 +1371,25 @@ class BudsController(
             if (trackAsForeground) {
                 activeForegroundConnectingSocket.compareAndSet(socket, null)
             }
-            runCatching { socket.close() }
+            closeSocketQuietly(socket)
             Log.d(CTRL_TAG, "Strategy ${strategy.kind} failed: ${ex.message}")
             null
+        }
+    }
+
+    private fun closeSocketQuietly(socket: BluetoothSocket?) {
+        if (socket == null) return
+        runCatching { socket.close() }
+        lastRfcommCloseElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun awaitRfcommCloseCooldown() {
+        val lastClose = lastRfcommCloseElapsedMs
+        if (lastClose <= 0L) return
+        val elapsed = SystemClock.elapsedRealtime() - lastClose
+        val remaining = RFCOMM_CLOSE_COOLDOWN_MS - elapsed
+        if (remaining > 0L) {
+            SystemClock.sleep(remaining)
         }
     }
 
@@ -1313,8 +1415,8 @@ class BudsController(
     }
 
     private fun closeForegroundSocketsOnly() {
-        activeForegroundConnectingSocket.getAndSet(null)?.let { runCatching { it.close() } }
-        activeForegroundSocket.getAndSet(null)?.let { runCatching { it.close() } }
+        activeForegroundConnectingSocket.getAndSet(null)?.let { closeSocketQuietly(it) }
+        activeForegroundSocket.getAndSet(null)?.let { closeSocketQuietly(it) }
     }
 
     private fun applyTelemetry(reading: RedmiBudsProtocol.TelemetryReading) {

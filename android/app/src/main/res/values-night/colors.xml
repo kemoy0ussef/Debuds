@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="window_background">#FF0A0A0A</color>
+    <color name="widget_card_bg">#FF171717</color>
+    <color name="widget_card_stroke">#FF292929</color>
+    <color name="widget_tile_bg">#FF202020</color>
+    <color name="widget_toggle_off_bg">#FF262626</color>
+    <color name="widget_fg">#FFFAFAFA</color>
+    <color name="widget_muted">#FFA3A3A3</color>
+    <color name="widget_connected_dot">#FF34D399</color>
+    <color name="widget_active_bg">#FFFAFAFA</color>
+    <color name="widget_active_fg">#FF171717</color>
+    <color name="widget_active_muted">#FF525252</color>
 </resources>

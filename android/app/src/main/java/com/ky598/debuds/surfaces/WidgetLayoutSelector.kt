@@ -12,7 +12,8 @@ enum class FullCompanionLayout {
 }
 
 enum class SquareBatteryLayout {
-    COMPACT,
+    COMPACT_NARROW,
+    COMPACT_WIDE,
     NORMAL,
 }
 
@@ -25,11 +26,12 @@ enum class LowLatencyButtonLayout {
  * Pure JVM-testable layout breakpoint selector for Debuds home-screen widgets.
  */
 object WidgetLayoutSelector {
-    const val COMPACT_WIDE_THRESHOLD_DP: Int = 230
+    const val COMPACT_WIDE_THRESHOLD_DP: Int = 260
     const val LOW_LATENCY_WIDE_THRESHOLD_DP: Int = 110
-    const val SQUARE_TWO_ROW_THRESHOLD_DP: Int = 115
-    const val COMPANION_TWO_ROW_THRESHOLD_DP: Int = 115
-    const val COMPANION_TALL_THRESHOLD_DP: Int = 215
+    const val SQUARE_TWO_ROW_THRESHOLD_DP: Int = 155
+    const val SQUARE_COMPACT_WIDE_THRESHOLD_DP: Int = 200
+    const val COMPANION_TWO_ROW_THRESHOLD_DP: Int = 160
+    const val COMPANION_TALL_THRESHOLD_DP: Int = 230
 
     fun selectCompactBattery(widthDp: Int): CompactBatteryLayout {
         return if (widthDp >= COMPACT_WIDE_THRESHOLD_DP) {
@@ -48,10 +50,14 @@ object WidgetLayoutSelector {
     }
 
     fun selectSquareBattery(heightDp: Int): SquareBatteryLayout {
-        return if (heightDp < SQUARE_TWO_ROW_THRESHOLD_DP) {
-            SquareBatteryLayout.COMPACT
-        } else {
-            SquareBatteryLayout.NORMAL
+        return selectSquareBattery(widthDp = 0, heightDp = heightDp)
+    }
+
+    fun selectSquareBattery(widthDp: Int, heightDp: Int): SquareBatteryLayout {
+        return when {
+            heightDp >= SQUARE_TWO_ROW_THRESHOLD_DP -> SquareBatteryLayout.NORMAL
+            widthDp >= SQUARE_COMPACT_WIDE_THRESHOLD_DP -> SquareBatteryLayout.COMPACT_WIDE
+            else -> SquareBatteryLayout.COMPACT_NARROW
         }
     }
 

@@ -8,5 +8,6 @@ import android.content.Context
 interface SurfaceCoordinator {
     fun hasAnyWidgets(context: Context): Boolean
     fun updateAllWidgets(context: Context)
+    fun forceUpdateAllWidgets(context: Context) = updateAllWidgets(context)
     fun requestTileRefresh(context: Context)
 }

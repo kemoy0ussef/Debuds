@@ -42,9 +42,13 @@ fun ControlsCard(
     autoLowLatency: Boolean,
     autoLowLatencyPending: Boolean,
     showBatteryOptimizationHint: Boolean,
+    liveCompanion: Boolean,
+    liveCompanionPending: Boolean,
+    liveCompanionHint: String?,
     themeMode: ThemeMode,
     onToggleLowLatency: (Boolean) -> Unit,
     onToggleAutoLowLatency: (Boolean) -> Unit,
+    onToggleLiveCompanion: (Boolean) -> Unit,
     onRequestBackgroundAccess: () -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
@@ -166,7 +170,61 @@ fun ControlsCard(
                 color = colorScheme.outlineVariant,
             )
 
-            // 3. Theme
+            // 3. Live Companion
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.control_live_companion),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colorScheme.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.control_live_companion_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = liveCompanion,
+                        onCheckedChange = onToggleLiveCompanion,
+                        enabled = !liveCompanionPending,
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = liveCompanionHint != null,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    Text(
+                        text = liveCompanionHint.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                color = colorScheme.outlineVariant,
+            )
+
+            // 4. Theme
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

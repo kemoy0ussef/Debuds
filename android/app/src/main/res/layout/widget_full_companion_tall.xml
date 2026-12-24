@@ -4,7 +4,7 @@
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_bg_card_light"
+    android:background="@drawable/widget_bg_card"
     android:orientation="vertical"
     android:paddingStart="16dp"
     android:paddingTop="14dp"
@@ -34,7 +34,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:text="@string/device_title"
-                android:textColor="#FF171717"
+                android:textColor="@color/widget_fg"
                 android:textSize="14sp"
                 android:textStyle="bold" />
 
@@ -53,7 +53,7 @@
                 android:fontFamily="sans-serif"
                 android:maxLines="1"
                 android:text="@string/widget_status_disconnected"
-                android:textColor="#FF737373"
+                android:textColor="@color/widget_muted"
                 android:textSize="11sp" />
         </LinearLayout>
 
@@ -74,7 +74,7 @@
                 android:layout_height="match_parent"
                 android:layout_marginEnd="8dp"
                 android:layout_weight="1"
-                android:background="@drawable/widget_bg_tile_light"
+                android:background="@drawable/widget_bg_tile"
                 android:gravity="center_vertical"
                 android:orientation="vertical"
                 android:paddingStart="12dp"
@@ -91,7 +91,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/widget_left_label"
-                    android:textColor="#FF737373"
+                    android:textColor="@color/widget_muted"
                     android:textSize="11sp" />
 
                 <LinearLayout
@@ -110,7 +110,7 @@
                         android:includeFontPadding="false"
                         android:maxLines="1"
                         android:text="@string/widget_battery_placeholder"
-                        android:textColor="#FF171717"
+                        android:textColor="@color/widget_fg"
                         android:textSize="19sp"
                         android:textStyle="bold" />
 
@@ -131,7 +131,7 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:background="@drawable/widget_bg_tile_light"
+                android:background="@drawable/widget_bg_tile"
                 android:gravity="center_vertical"
                 android:orientation="vertical"
                 android:paddingStart="12dp"
@@ -147,7 +147,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/widget_right_label"
-                    android:textColor="#FF737373"
+                    android:textColor="@color/widget_muted"
                     android:textSize="11sp" />
 
                 <LinearLayout
@@ -166,7 +166,7 @@
                         android:includeFontPadding="false"
                         android:maxLines="1"
                         android:text="@string/widget_battery_placeholder"
-                        android:textColor="#FF171717"
+                        android:textColor="@color/widget_fg"
                         android:textSize="19sp"
                         android:textStyle="bold" />
 
@@ -189,7 +189,7 @@
             android:layout_height="0dp"
             android:layout_marginTop="8dp"
             android:layout_weight="1"
-            android:background="@drawable/widget_bg_tile_light"
+            android:background="@drawable/widget_bg_tile"
             android:gravity="center_vertical"
             android:orientation="vertical"
             android:paddingStart="12dp"
@@ -212,7 +212,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/widget_case_label"
-                    android:textColor="#FF737373"
+                    android:textColor="@color/widget_muted"
                     android:textSize="11sp" />
 
                 <TextView
@@ -224,7 +224,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/widget_case_last_known"
-                    android:textColor="#FF737373"
+                    android:textColor="@color/widget_muted"
                     android:textSize="11sp"
                     android:visibility="gone" />
             </LinearLayout>
@@ -245,7 +245,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/widget_battery_placeholder"
-                    android:textColor="#FF737373"
+                    android:textColor="@color/widget_muted"
                     android:textSize="19sp"
                     android:textStyle="bold" />
 
@@ -261,21 +261,12 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Hairline divider -->
-    <LinearLayout
-        android:id="@+id/widget_divider"
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:layout_marginTop="10dp"
-        android:layout_marginBottom="8dp"
-        android:background="#FFE5E5E5"
-        android:orientation="horizontal" />
-
     <!-- Interactive Low Latency Mode row -->
     <LinearLayout
         android:id="@+id/widget_low_latency_row"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -287,14 +278,14 @@
             android:fontFamily="sans-serif-medium"
             android:maxLines="1"
             android:text="@string/widget_low_latency_mode_label"
-            android:textColor="#FF171717"
+            android:textColor="@color/widget_fg"
             android:textSize="13sp" />
 
         <TextView
             android:id="@+id/widget_ll_toggle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/widget_toggle_off_light"
+            android:background="@drawable/widget_toggle_off"
             android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:minWidth="52dp"
@@ -303,7 +294,7 @@
             android:paddingEnd="12dp"
             android:paddingBottom="4dp"
             android:text="@string/widget_low_latency_off"
-            android:textColor="#FF737373"
+            android:textColor="@color/widget_muted"
             android:textSize="12sp"
             android:textStyle="bold" />
     </LinearLayout>

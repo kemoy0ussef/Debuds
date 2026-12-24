@@ -17,6 +17,9 @@ import com.ky598.debuds.bluetooth.BudsController
 private const val BT_EVENT_TAG = "DebudsBtEvent"
 private const val GO_ASYNC_HARD_CAP_MS = 6500L
 private const val FAST_CONNECT_BUDGET_MS = 5200L
+private const val VENDOR_EVENT_STALE_MS = 1_000L
+private const val VENDOR_EVENT_HARD_CAP_MS = 5500L
+private const val VENDOR_EVENT_REFRESH_BUDGET_MS = 4500L
 
 /**
  * Manifest-registered BroadcastReceiver for Android's exempted Bluetooth connection broadcasts.
@@ -56,6 +59,7 @@ class BluetoothEventReceiver : BroadcastReceiver() {
                 }
                 ConnectRetryWorker.cancel(appContext)
                 BatteryRefreshWorker.cancel(appContext)
+                LiveCompanionService.stop(appContext)
                 controller.onDeviceDisconnected(device.address)
             }
 
@@ -66,6 +70,47 @@ class BluetoothEventReceiver : BroadcastReceiver() {
             BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                 handleProfileChange(appContext, controller, intent, BluetoothProfile.HEADSET)
             }
+
+            BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT -> {
+                handleVendorSpecificEvent(appContext, controller, intent)
+            }
+        }
+    }
+
+    private fun handleVendorSpecificEvent(
+        appContext: Context,
+        controller: BudsController,
+        intent: Intent,
+    ) {
+        if (!BatteryRefreshWorker.hasActiveSurface(appContext)) {
+            return
+        }
+        val device = extractDevice(intent) ?: return
+        if (!controller.isTargetDevice(device)) {
+            return
+        }
+        val cmd = intent.getStringExtra(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD)
+        val isBatteryEvent = cmd.isNullOrBlank() ||
+            cmd.equals("+IPHONEACCEV", ignoreCase = true) ||
+            cmd.equals("IPHONEACCEV", ignoreCase = true)
+        if (!isBatteryEvent) {
+            return
+        }
+        if (!controller.isTelemetryStale(VENDOR_EVENT_STALE_MS)) {
+            return
+        }
+        BoundedReceiverRunner.run(
+            receiver = this,
+            tag = BT_EVENT_TAG,
+            hardCapMs = VENDOR_EVENT_HARD_CAP_MS,
+        ) {
+            controller.refreshBatteryInBackground(
+                maxBudgetMs = VENDOR_EVENT_REFRESH_BUDGET_MS,
+                minStaleMs = VENDOR_EVENT_STALE_MS,
+            )
+            val surfaces = DebudsApplication.container(appContext).surfaceCoordinator
+            surfaces.updateAllWidgets(appContext)
+            surfaces.requestTileRefresh(appContext)
         }
     }
 
@@ -90,6 +135,7 @@ class BluetoothEventReceiver : BroadcastReceiver() {
                 }
                 ConnectRetryWorker.cancel(appContext)
                 BatteryRefreshWorker.cancel(appContext)
+                LiveCompanionService.stop(appContext)
                 controller.onDeviceDisconnected(device.address)
             }
         }
@@ -100,6 +146,9 @@ class BluetoothEventReceiver : BroadcastReceiver() {
         controller: BudsController,
         address: String,
     ) {
+        if (controller.getLiveCompanion()) {
+            LiveCompanionService.start(appContext)
+        }
         BoundedReceiverRunner.run(
             receiver = this,
             tag = BT_EVENT_TAG,

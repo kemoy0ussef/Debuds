@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:description="@string/widget_full_companion_desc"
     android:initialLayout="@layout/widget_full_companion"
+    android:previewLayout="@layout/widget_preview_full_companion"
     android:minHeight="40dp"
     android:minResizeHeight="40dp"
     android:minResizeWidth="220dp"

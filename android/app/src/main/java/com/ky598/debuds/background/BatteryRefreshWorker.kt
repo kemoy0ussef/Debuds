@@ -39,6 +39,10 @@ class BatteryRefreshWorker(
         if (!controller.store.isUserUnlocked()) {
             return@withContext Result.success()
         }
+        if (LiveCompanionService.isRunning || controller.isLiveServiceActive()) {
+            cancel(applicationContext)
+            return@withContext Result.success()
+        }
         if (!hasActiveSurface(applicationContext)) {
             cancel(applicationContext)
             return@withContext Result.success()
@@ -53,7 +57,11 @@ class BatteryRefreshWorker(
         controller.refreshBatteryInBackground(6000L)
         surfaces.updateAllWidgets(applicationContext)
 
-        if (controller.isTargetCurrentlyConnected() && hasActiveSurface(applicationContext)) {
+        if (!LiveCompanionService.isRunning &&
+            !controller.isLiveServiceActive() &&
+            controller.isTargetCurrentlyConnected() &&
+            hasActiveSurface(applicationContext)
+        ) {
             enqueueQuickRefresh(applicationContext, ExistingWorkPolicy.REPLACE)
         } else {
             cancel(applicationContext)
@@ -62,6 +70,9 @@ class BatteryRefreshWorker(
     }
 
     companion object {
+        private val scheduleLock = Any()
+        private var lastScheduledState: Boolean? = null
+
         fun hasActiveSurface(context: Context): Boolean {
             val appContext = context.applicationContext
             val container = DebudsApplication.container(appContext)
@@ -71,8 +82,16 @@ class BatteryRefreshWorker(
 
         fun syncSchedule(context: Context, snapshot: DeviceSnapshot) {
             val appContext = context.applicationContext
-            val shouldRun = snapshot.status == ConnectionStatus.CONNECTED &&
+            val controller = DebudsApplication.container(appContext).controller
+            val liveServiceActive = LiveCompanionService.isRunning || controller.isLiveServiceActive()
+            val shouldRun = !liveServiceActive &&
+                snapshot.status == ConnectionStatus.CONNECTED &&
                 hasActiveSurface(appContext)
+            synchronized(scheduleLock) {
+                if (lastScheduledState == shouldRun) {
+                    return
+                }
+            }
             if (shouldRun) {
                 enqueue(appContext)
             } else {
@@ -85,7 +104,9 @@ class BatteryRefreshWorker(
             val periodic = PeriodicWorkRequestBuilder<BatteryRefreshWorker>(
                 PERIODIC_SAFETY_INTERVAL_MINUTES,
                 TimeUnit.MINUTES,
-            ).build()
+            )
+                .setInitialDelay(PERIODIC_SAFETY_INTERVAL_MINUTES, TimeUnit.MINUTES)
+                .build()
 
             runCatching {
                 WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
@@ -95,12 +116,21 @@ class BatteryRefreshWorker(
                 )
             }
             enqueueQuickRefresh(appContext, ExistingWorkPolicy.KEEP)
+            synchronized(scheduleLock) {
+                lastScheduledState = true
+            }
         }
 
         fun enqueueImmediateIfStale(context: Context, maxAgeMs: Long = 60_000L) {
             val appContext = context.applicationContext
             val controller = DebudsApplication.container(appContext).controller
-            if (!controller.store.isUserUnlocked() || !controller.isTelemetryStale(maxAgeMs)) {
+            if (LiveCompanionService.isRunning ||
+                controller.isLiveServiceActive() ||
+                !controller.store.isUserUnlocked() ||
+                controller.currentSnapshot().status != ConnectionStatus.CONNECTED ||
+                !hasActiveSurface(appContext) ||
+                !controller.isTelemetryStale(maxAgeMs)
+            ) {
                 return
             }
             val request = OneTimeWorkRequestBuilder<BatteryRefreshWorker>().build()
@@ -128,6 +158,9 @@ class BatteryRefreshWorker(
         }
 
         fun cancel(context: Context) {
+            synchronized(scheduleLock) {
+                lastScheduledState = false
+            }
             runCatching {
                 val wm = WorkManager.getInstance(context.applicationContext)
                 wm.cancelUniqueWork(UNIQUE_PERIODIC_REFRESH_WORK_NAME)

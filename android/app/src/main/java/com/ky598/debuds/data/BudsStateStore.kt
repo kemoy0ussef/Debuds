@@ -33,6 +33,7 @@ private const val KEY_CASE_LIVE = "case_live"
 private const val KEY_CASE_UPDATED_AT = "case_updated_at"
 private const val KEY_LL_ENABLED = "ll_enabled"
 private const val KEY_AUTO_LL = "auto_low_latency"
+private const val KEY_LIVE_COMPANION = "live_companion"
 private const val KEY_PREFERRED_STRATEGY_KIND = "preferred_strategy_kind"
 private const val KEY_PREFERRED_STRATEGY_UUID = "preferred_strategy_uuid"
 private const val KEY_EPOCH_CONNECTED = "epoch_connected"
@@ -198,6 +199,16 @@ class BudsStateStore(private val appContext: Context) {
     fun setAutoLowLatency(enabled: Boolean) {
         val prefs = statePrefs() ?: return
         prefs.edit { putBoolean(KEY_AUTO_LL, enabled) }
+    }
+
+    fun getLiveCompanion(): Boolean {
+        val prefs = statePrefs() ?: return false
+        return prefs.getBoolean(KEY_LIVE_COMPANION, false)
+    }
+
+    fun setLiveCompanion(enabled: Boolean) {
+        val prefs = statePrefs() ?: return
+        prefs.edit { putBoolean(KEY_LIVE_COMPANION, enabled) }
     }
 
     fun isQsTileAdded(): Boolean {

@@ -97,4 +97,26 @@ class ConnectStrategyPlannerTest {
             result,
         )
     }
+
+    @Test
+    fun excludesGoogleFastPairEventStreamUuidInAnyCase() {
+        val uuids = listOf(
+            "df21fe2c-2515-4fdb-8886-f12c4d67927c",
+            "DF21FE2C-2515-4FDB-8886-F12C4D67927C",
+            "a1b2c3d4-1234-5678-9abc-def012345678",
+        )
+
+        val result = ConnectStrategyPlanner.plan(deviceUuids = uuids, preferred = null)
+        assertEquals(
+            listOf(
+                ConnectStrategy(ConnectStrategyPlanner.KIND_CHANNEL_6_SECURE),
+                ConnectStrategy(ConnectStrategyPlanner.KIND_CHANNEL_6_INSECURE),
+                ConnectStrategy(ConnectStrategyPlanner.KIND_UUID_SECURE, "a1b2c3d4-1234-5678-9abc-def012345678"),
+                ConnectStrategy(ConnectStrategyPlanner.KIND_UUID_INSECURE, "a1b2c3d4-1234-5678-9abc-def012345678"),
+                ConnectStrategy(ConnectStrategyPlanner.KIND_SPP_SECURE),
+                ConnectStrategy(ConnectStrategyPlanner.KIND_SPP_INSECURE),
+            ),
+            result,
+        )
+    }
 }

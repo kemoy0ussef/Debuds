@@ -8,5 +8,6 @@ import android.content.Context
 object AndroidSurfaceCoordinator : SurfaceCoordinator {
     override fun hasAnyWidgets(context: Context): Boolean = WidgetUpdater.hasAnyWidgets(context)
     override fun updateAllWidgets(context: Context) = WidgetUpdater.updateAll(context)
+    override fun forceUpdateAllWidgets(context: Context) = WidgetUpdater.forceUpdateAll(context)
     override fun requestTileRefresh(context: Context) = LowLatencyTileService.requestRefresh(context)
 }

@@ -15,12 +15,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.ky598.debuds.background.BatteryRefreshWorker
 import com.ky598.debuds.background.ConnectRetryWorker
+import com.ky598.debuds.background.LiveCompanionService
 import com.ky598.debuds.protocol.ConnectionStatus
 import com.ky598.debuds.protocol.ThemeMode
 import com.ky598.debuds.protocol.toSurfaceChangeKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -30,7 +34,8 @@ import java.util.concurrent.Executors
 private const val APP_LOG_TAG = "DebudsApp"
 private const val ACTION_BT_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
 private const val USER_PRESENT_STALE_MS = 60_000L
-private const val BT_BATTERY_EVENT_STALE_MS = 15_000L
+private const val BT_BATTERY_EVENT_STALE_MS = 1_000L
+private const val TRANSIENT_CONNECTING_DEBOUNCE_MS = 1200L
 
 class DebudsApplication : Application() {
     lateinit var container: DebudsAppContainer
@@ -76,6 +81,9 @@ class DebudsApplication : Application() {
                 }
 
                 ACTION_BT_BATTERY_LEVEL_CHANGED -> {
+                    if (!BatteryRefreshWorker.hasActiveSurface(this@DebudsApplication)) {
+                        return
+                    }
                     val device = IntentCompat.getParcelableExtra(
                         intent,
                         BluetoothDevice.EXTRA_DEVICE,
@@ -87,7 +95,10 @@ class DebudsApplication : Application() {
                         return
                     }
                     refreshExecutor.execute {
-                        controller.refreshBatteryInBackground(4500L)
+                        controller.refreshBatteryInBackground(
+                            maxBudgetMs = 4500L,
+                            minStaleMs = BT_BATTERY_EVENT_STALE_MS,
+                        )
                         surfaces.updateAllWidgets(this@DebudsApplication)
                     }
                 }
@@ -102,6 +113,7 @@ class DebudsApplication : Application() {
                     ) {
                         ConnectRetryWorker.cancel(this@DebudsApplication)
                         BatteryRefreshWorker.cancel(this@DebudsApplication)
+                        LiveCompanionService.stop(this@DebudsApplication)
                         controller.onAdapterDisabled()
                     } else if (state == BluetoothAdapter.STATE_ON) {
                         refreshExecutor.execute {
@@ -130,9 +142,14 @@ class DebudsApplication : Application() {
             controller.snapshot
                 .distinctUntilChangedBy { it.toSurfaceChangeKey() }
                 .drop(1)
-                .collect {
+                .conflate()
+                .collectLatest { snapshot ->
+                    if (snapshot.status == ConnectionStatus.CONNECTING) {
+                        delay(TRANSIENT_CONNECTING_DEBOUNCE_MS)
+                    }
                     surfaces.updateAllWidgets(this@DebudsApplication)
                     surfaces.requestTileRefresh(this@DebudsApplication)
+                    LiveCompanionService.refreshNotificationIfRunning(this@DebudsApplication)
                 }
         }
 
@@ -141,6 +158,11 @@ class DebudsApplication : Application() {
                 .distinctUntilChangedBy { it.status == ConnectionStatus.CONNECTED }
                 .drop(1)
                 .collect { snapshot ->
+                    if (snapshot.status == ConnectionStatus.CONNECTED && controller.getLiveCompanion()) {
+                        LiveCompanionService.start(this@DebudsApplication)
+                    } else if (snapshot.status == ConnectionStatus.DISCONNECTED) {
+                        LiveCompanionService.stop(this@DebudsApplication)
+                    }
                     BatteryRefreshWorker.syncSchedule(this@DebudsApplication, snapshot)
                 }
         }
@@ -150,7 +172,7 @@ class DebudsApplication : Application() {
                 withContext(Dispatchers.Main.immediate) {
                     reconcilePersistedNightMode()
                 }
-                surfaces.updateAllWidgets(this@DebudsApplication)
+                surfaces.forceUpdateAllWidgets(this@DebudsApplication)
             }
         }
     }
@@ -166,7 +188,7 @@ class DebudsApplication : Application() {
                 this,
                 liveRefreshReceiver,
                 filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED,
+                ContextCompat.RECEIVER_EXPORTED,
             )
         }
     }
@@ -176,7 +198,8 @@ class DebudsApplication : Application() {
         val nextNightMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
         if (nextNightMask != lastUiNightMask) {
             lastUiNightMask = nextNightMask
-            container.surfaceCoordinator.updateAllWidgets(this)
+            container.surfaceCoordinator.forceUpdateAllWidgets(this)
+            LiveCompanionService.refreshNotificationIfRunning(this, force = true)
         }
     }
 

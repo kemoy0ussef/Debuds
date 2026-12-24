@@ -35,7 +35,12 @@ class CompactBatteryWidgetProvider : AppWidgetProvider() {
         )
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        WidgetUpdater.onWidgetsDeleted(appWidgetIds)
+    }
+
     override fun onDisabled(context: Context) {
+        WidgetUpdater.invalidateCache()
         val controller = DebudsApplication.container(context.applicationContext).controller
         BatteryRefreshWorker.syncSchedule(context, controller.currentSnapshot())
     }

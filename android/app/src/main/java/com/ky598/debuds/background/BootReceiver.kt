@@ -35,6 +35,9 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             controller.reconcileWithLiveBluetooth()
             if (controller.isTargetCurrentlyConnected()) {
+                if (controller.getLiveCompanion()) {
+                    LiveCompanionService.start(appContext)
+                }
                 val outcome = controller.handleBackgroundConnectFast(null, BOOT_FAST_CONNECT_BUDGET_MS)
                 if (outcome == BackgroundConnectResult.RETRY_NEEDED) {
                     ConnectRetryWorker.enqueue(appContext, null)
