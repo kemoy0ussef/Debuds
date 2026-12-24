@@ -1,7 +1,11 @@
 package com.ky598.debuds.ui.theme
 
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -11,8 +15,11 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -21,6 +28,7 @@ import com.ky598.debuds.protocol.EpochPolicy
 import com.ky598.debuds.protocol.ThemeMode
 
 const val TABULAR_NUMERALS_FEATURE: String = "tnum"
+private const val THEME_ANIMATION_DURATION_MS = 220
 
 @Immutable
 data class DebudsStatusColors(
@@ -41,7 +49,7 @@ private val DarkStatusColors = DebudsStatusColors(
     lowBattery = Color(0xFFF87171),
 )
 
-val LocalDebudsStatusColors = staticCompositionLocalOf { LightStatusColors }
+val LocalDebudsStatusColors = compositionLocalOf { LightStatusColors }
 
 private val MonochromeLightColorScheme = lightColorScheme(
     primary = Color(0xFF141414),
@@ -149,20 +157,85 @@ val DebudsTypography = Typography(
 )
 
 @Composable
+private fun animateThemeColor(target: Color, label: String): Color {
+    val animated by animateColorAsState(
+        targetValue = target,
+        animationSpec = tween(
+            durationMillis = THEME_ANIMATION_DURATION_MS,
+            easing = FastOutSlowInEasing,
+        ),
+        label = label,
+    )
+    return animated
+}
+
+@Composable
+private fun animateColorScheme(target: ColorScheme): ColorScheme = target.copy(
+    primary = animateThemeColor(target.primary, "primary"),
+    onPrimary = animateThemeColor(target.onPrimary, "onPrimary"),
+    primaryContainer = animateThemeColor(target.primaryContainer, "primaryContainer"),
+    onPrimaryContainer = animateThemeColor(target.onPrimaryContainer, "onPrimaryContainer"),
+    inversePrimary = animateThemeColor(target.inversePrimary, "inversePrimary"),
+    secondary = animateThemeColor(target.secondary, "secondary"),
+    onSecondary = animateThemeColor(target.onSecondary, "onSecondary"),
+    secondaryContainer = animateThemeColor(target.secondaryContainer, "secondaryContainer"),
+    onSecondaryContainer = animateThemeColor(target.onSecondaryContainer, "onSecondaryContainer"),
+    tertiary = animateThemeColor(target.tertiary, "tertiary"),
+    onTertiary = animateThemeColor(target.onTertiary, "onTertiary"),
+    tertiaryContainer = animateThemeColor(target.tertiaryContainer, "tertiaryContainer"),
+    onTertiaryContainer = animateThemeColor(target.onTertiaryContainer, "onTertiaryContainer"),
+    background = animateThemeColor(target.background, "background"),
+    onBackground = animateThemeColor(target.onBackground, "onBackground"),
+    surface = animateThemeColor(target.surface, "surface"),
+    onSurface = animateThemeColor(target.onSurface, "onSurface"),
+    surfaceVariant = animateThemeColor(target.surfaceVariant, "surfaceVariant"),
+    onSurfaceVariant = animateThemeColor(target.onSurfaceVariant, "onSurfaceVariant"),
+    surfaceTint = animateThemeColor(target.surfaceTint, "surfaceTint"),
+    inverseSurface = animateThemeColor(target.inverseSurface, "inverseSurface"),
+    inverseOnSurface = animateThemeColor(target.inverseOnSurface, "inverseOnSurface"),
+    error = animateThemeColor(target.error, "error"),
+    onError = animateThemeColor(target.onError, "onError"),
+    errorContainer = animateThemeColor(target.errorContainer, "errorContainer"),
+    onErrorContainer = animateThemeColor(target.onErrorContainer, "onErrorContainer"),
+    outline = animateThemeColor(target.outline, "outline"),
+    outlineVariant = animateThemeColor(target.outlineVariant, "outlineVariant"),
+    scrim = animateThemeColor(target.scrim, "scrim"),
+    surfaceBright = animateThemeColor(target.surfaceBright, "surfaceBright"),
+    surfaceDim = animateThemeColor(target.surfaceDim, "surfaceDim"),
+    surfaceContainer = animateThemeColor(target.surfaceContainer, "surfaceContainer"),
+    surfaceContainerHigh = animateThemeColor(target.surfaceContainerHigh, "surfaceContainerHigh"),
+    surfaceContainerHighest = animateThemeColor(target.surfaceContainerHighest, "surfaceContainerHighest"),
+    surfaceContainerLow = animateThemeColor(target.surfaceContainerLow, "surfaceContainerLow"),
+    surfaceContainerLowest = animateThemeColor(target.surfaceContainerLowest, "surfaceContainerLowest"),
+)
+
+@Composable
+private fun animateStatusColors(target: DebudsStatusColors): DebudsStatusColors = DebudsStatusColors(
+    connected = animateThemeColor(target.connected, "statusConnected"),
+    charging = animateThemeColor(target.charging, "statusCharging"),
+    lowBattery = animateThemeColor(target.lowBattery, "statusLowBattery"),
+)
+
+@Composable
 fun DebudsTheme(
     themeMode: ThemeMode,
     content: @Composable () -> Unit,
 ) {
     val isDark = EpochPolicy.resolveIsDarkTheme(themeMode, isSystemInDarkTheme())
     val context = LocalContext.current
-    val colorScheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val configuration = LocalConfiguration.current
+    val targetColorScheme = remember(isDark, configuration) {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
+            isDark -> MonochromeDarkColorScheme
+            else -> MonochromeLightColorScheme
         }
-        isDark -> MonochromeDarkColorScheme
-        else -> MonochromeLightColorScheme
     }
-    val statusColors = if (isDark) DarkStatusColors else LightStatusColors
+    val targetStatusColors = if (isDark) DarkStatusColors else LightStatusColors
+    val colorScheme = animateColorScheme(targetColorScheme)
+    val statusColors = animateStatusColors(targetStatusColors)
 
     CompositionLocalProvider(LocalDebudsStatusColors provides statusColors) {
         MaterialTheme(
